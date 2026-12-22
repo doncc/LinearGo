@@ -1,0 +1,21 @@
+{
+  "name": "@lineargo/contracts",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs=>{fs.mkdirSync('dist/generated',{recursive:true});for(const f of ['toolCatalog.json','contractSummary.json','instructions.txt']){fs.copyFileSync('src/generated/'+f,'dist/generated/'+f)}})\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.1.0"
+  }
+}

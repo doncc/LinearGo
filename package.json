@@ -1,0 +1,28 @@
+{
+  "name": "lineargo",
+  "private": true,
+  "version": "1.0.1",
+  "type": "module",
+  "engines": {
+    "node": ">=24.22.1"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "contracts:extract": "node scripts/extract-contracts.mjs",
+    "build": "npm run build --workspace=@lineargo/contracts && npm run build --workspace=@lineargo/domain && npm run build --workspace=@lineargo/server && npm run build --workspace=@lineargo/web",
+    "typecheck": "npm run typecheck --workspace=@lineargo/contracts && npm run typecheck --workspace=@lineargo/domain && npm run typecheck --workspace=@lineargo/server && npm run typecheck --workspace=@lineargo/web",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "db:migrate": "npm run db:migrate --workspace=@lineargo/server",
+    "start": "npm run start --workspace=@lineargo/server"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.0",
+    "@types/node": "^24.0.0",
+    "tsx": "^4.21.0"
+  }
+}

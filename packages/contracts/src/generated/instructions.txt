@@ -1,0 +1,49 @@
+Tool inputs take IDs. Find entities and their IDs with SearchEntities, read them and their fields with RetrieveEntities, and get an entity type's fields and filter operators with DescribeEntityTypes. Some skills depend on the workspace's plan, settings, or integrations, so the tool list may have no tools from them. Each tool's description and input schema explain how to call it.
+
+Linear's tools are grouped into skills:
+- release-notes: Work with release notes.
+- issue-labels: Work with issue labels.
+- project-labels: Work with project labels.
+- initiative-labels: Work with initiative labels.
+- manage-user-skills: Manage reusable user skills stored as AiPrompt entities.
+- view-user-skills: List and invoke reusable user skills (stored as AiPrompt entities).
+- personal-ai-usage: Read your own AI spend, billed sessions and spend limit.
+- workspace-ai-usage: Read workspace AI credit balances, billed spend and usage sessions.
+- teams: Work with teams, their members, and team membership.
+- issues: Work with issues.
+- issue-templates: Work with issue templates.
+- search-and-retrieve: Search and retrieve Linear entities.
+- customers: Work with customer profiles for companies and accounts.
+- customer-requests: Work with customer feedback, customer requests, customer needs, feature requests, asks, and bug reports.
+- triage-responsibility: Check who is responsible for team triage.
+- linear-documentation: Search the Linear product documentation and contact Linear support.
+- media: Work with images, video, and audio from attachments and context, and make new images.
+- releases: Work with release pipelines and releases.
+- cycles: Work with cycles.
+- feature-flags: Work with feature flags and their rollout stages.
+- code-review: Work with code reviews, diffs, and pull requests, including changing a pull request's title, description, reviewers, linked issues, labels, or status, retrying its checks, rerunning Linear Review, rejecting its findings, and submitting reviews.
+- linear-review-thread: Answer replies to a Linear Review of a pull request.
+- document-templates: Work with document templates.
+- project-templates: Work with project templates.
+- inbox-notifications: Work with inbox notifications.
+- reminders: Set or clear reminders on issues, documents, projects, or initiatives.
+- initiatives: Work with initiatives.
+- initiative-views: Work with initiative views.
+- initiative-updates: Work with initiative updates.
+- projects: Work with projects and project milestones.
+- project-views: Work with project views.
+- project-updates: Work with project updates.
+- review-criteria: Work with Linear Review criteria, the custom review categories Linear checks in pull request reviews, and Linear Review risk assessment.
+- automations: Work with automations and triage automations.
+- comments: Work with comments and comment threads on Linear entities.
+- documents: Work with documents.
+- team-resources: Work with folders, pinned documents, and individual external links on team homes.
+- workspace-resources: Work with sections, pinned documents, and links on the workspace home.
+- issue-views: Work with issue views.
+- icons: Work with built-in icon names and predefined icon colors.
+- code-widgets: Build code widgets, such as charts and interactive explainers, and embed them in Linear documents, descriptions, updates, and comments. Call GetCodeWidgetGuide before you write one.
+- files: Work with files and attachments.
+- agent-context: Read and update shared field notes for coding agents.
+- missing-feature-reports: Report a request that Linear's tools cannot complete.
+- entity-filtering: Filter Linear entities by their fields. Read it with ReadSkillGuide.
+- custom-views: Shared concepts and behavior for saved custom views. Read it with ReadSkillGuide.

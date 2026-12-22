@@ -1,0 +1,51 @@
+name: lineargo
+
+services:
+  lineargo-db:
+    image: postgres:17-alpine
+    container_name: lineargo-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lineargo}
+      POSTGRES_USER: ${POSTGRES_USER:-lineargo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lineargo_lan_dev_pass}
+    volumes:
+      - lineargo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lineargo} -d ${POSTGRES_DB:-lineargo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # 仅 Docker 内网通信，调试时可临时打开下面本机绑定
+    # ports:
+    #   - "127.0.0.1:5433:5432"
+
+  lineargo-app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: lineargo-app
+    restart: unless-stopped
+    depends_on:
+      lineargo-db:
+        condition: service_healthy
+    environment:
+      PORT: ${PORT:-3840}
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lineargo}:${POSTGRES_PASSWORD:-lineargo_lan_dev_pass}@lineargo-db:5432/${POSTGRES_DB:-lineargo}
+      UPLOAD_DIR: /data/uploads
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      COOKIE_SECRET: ${COOKIE_SECRET:-change_me_for_lan_cookie_secret}
+      TOKEN_ENC_KEY: ${TOKEN_ENC_KEY:-}
+      DOCS_DIR: /app/doc
+      BACKUP_STATUS_FILE: /data/backups/latest.json
+    ports:
+      - "${PORT:-3840}:3840"
+    volumes:
+      - lineargo_uploads:/data/uploads
+      - ../backups:/data/backups:ro
+
+volumes:
+  lineargo_pgdata:
+  lineargo_uploads:
