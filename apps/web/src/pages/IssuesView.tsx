@@ -12,6 +12,7 @@ import {
   type TeamItem,
   type UserItem,
 } from '../lib/api';
+import { splitVisibleLabels } from '../lib/issueDisplayHelper';
 
 export function IssuesView({
   title,
@@ -326,17 +327,34 @@ export function IssuesView({
                   <span className="hidden md:inline-block text-[11px] px-1.5 py-0.5 rounded shrink-0" style={{ background: 'var(--surface-raised)', color: 'var(--text-secondary)' }}>
                     {item.state?.name || '—'}
                   </span>
-                  <div className="hidden md:flex items-center gap-1.5">
-                    {item.labels.slice(0, 2).map((l) => (
-                      <span
-                        key={l.id}
-                        className="h-5 px-1.5 rounded text-[11px] flex items-center gap-1"
-                        style={{ background: 'var(--surface-raised)', color: 'var(--text-secondary)' }}
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: l.color }} />
-                        {l.name}
-                      </span>
-                    ))}
+                  <div className="hidden md:flex items-center gap-1.5 shrink-0">
+                    {(() => {
+                      const { visible, overflowCount, overflowTitle } = splitVisibleLabels(item.labels, 2);
+                      return (
+                        <>
+                          {visible.map((l) => (
+                            <span
+                              key={l.id}
+                              className="h-5 px-1.5 rounded text-[11px] flex items-center gap-1 shrink-0"
+                              style={{ background: 'var(--surface-raised)', color: 'var(--text-secondary)' }}
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full" style={{ background: l.color }} />
+                              {l.name}
+                            </span>
+                          ))}
+                          {overflowCount > 0 && (
+                            <span
+                              title={overflowTitle}
+                              aria-label={`还有 ${overflowCount} 个标签：${overflowTitle}`}
+                              className="h-5 px-1.5 rounded text-[11px] flex items-center tabular-nums shrink-0"
+                              style={{ background: 'var(--surface-raised)', color: 'var(--text-muted)' }}
+                            >
+                              +{overflowCount}
+                            </span>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                   <span className="hidden sm:block text-[12px] w-20 truncate text-right" style={{ color: 'var(--text-muted)' }}>
                     {item.assignee?.name || '未指派'}

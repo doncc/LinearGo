@@ -394,6 +394,7 @@ export function App() {
         teams={teams}
         users={users}
         projects={projects}
+        issueLabels={issueLabels}
         onClose={() => setActiveIssueId(null)}
         onChanged={() => setRefreshKey((k) => k + 1)}
         onOpenIssue={setActiveIssueId}

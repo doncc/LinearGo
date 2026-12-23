@@ -46,6 +46,11 @@ import {
   parseCommentTarget,
   parseLabelMutations,
 } from '../apps/server/src/services/issueCommentHelper.js';
+import {
+  buildCommentThread,
+  filterSelectableIssueLabels,
+  splitVisibleLabels,
+} from '../apps/web/src/lib/issueDisplayHelper.js';
 
 const LINEAR_SCHEMA_DIR = process.env.LINEAR_MCP_SCHEMA_DIR || '';
 
@@ -529,5 +534,63 @@ describe('6. 评论挂载目标与标签变更辅助模块（issueCommentHelper�
       addedIds: [UUID_3],
       removedIds: [UUID_2],
     });
+  });
+});
+
+describe('7. 前端列表标签与评论线程辅助模块（issueDisplayHelper）', () => {
+  it('splitVisibleLabels 正确裁剪前 2 个并生成溢出计数与提示文本', () => {
+    const sample = [
+      { id: '1', name: 'Bug', color: '#f00' },
+      { id: '2', name: 'Feature', color: '#0f0' },
+      { id: '3', name: 'Improvement', color: '#00f' },
+      { id: '4', name: 'perf', color: '#ff0' },
+    ];
+    const r1 = splitVisibleLabels(sample, 2);
+    expect(r1.visible.map((l) => l.name)).toEqual(['Bug', 'Feature']);
+    expect(r1.overflowCount).toBe(2);
+    expect(r1.overflowTitle).toBe('Improvement、perf');
+
+    const r2 = splitVisibleLabels(sample.slice(0, 2), 2);
+    expect(r2.overflowCount).toBe(0);
+    expect(r2.overflowTitle).toBe('');
+  });
+
+  it('filterSelectableIssueLabels 排除停用与分组标签并按团队过滤', () => {
+    const labels = [
+      { id: '1', name: 'Bug', color: '#f00', teamId: null },
+      { id: '2', name: 'TeamAOnly', color: '#0f0', teamId: 't-a' },
+      { id: '3', name: 'TeamBOnly', color: '#00f', teamId: 't-b' },
+      { id: '4', name: 'Retired', color: '#999', teamId: null, retiredAt: '2026-12-01T00:00:00Z' },
+      { id: '5', name: 'Group', color: '#888', teamId: null, isGroup: true },
+    ];
+    expect(filterSelectableIssueLabels(labels, 't-a').map((l) => l.name)).toEqual(['Bug', 'TeamAOnly']);
+    expect(filterSelectableIssueLabels(labels, null).map((l) => l.name)).toEqual(['Bug']);
+  });
+
+  it('buildCommentThread 正确归组回复、限制缩进深度、处理已删父评论与环保护', () => {
+    const list = [
+      { id: 'c1', parentId: null, createdAt: '1', author: { name: 'Alice' } },
+      { id: 'c2', parentId: null, createdAt: '2', author: { name: 'Bob' } },
+      { id: 'c1-1', parentId: 'c1', createdAt: '3', author: { name: 'Carol' } },
+      { id: 'c1-1-1', parentId: 'c1-1', createdAt: '4', author: { name: 'Dave' } },
+      { id: 'c1-1-1-1', parentId: 'c1-1-1', createdAt: '5', author: { name: 'Eve' } },
+      { id: 'orphan', parentId: 'deleted-parent', createdAt: '6', author: { name: 'Frank' } },
+    ];
+    const nodes = buildCommentThread(list);
+    expect(nodes.map((n) => [n.comment.id, n.depth, n.replyToName, n.parentMissing])).toEqual([
+      ['c1', 0, null, false],
+      ['c1-1', 1, 'Alice', false],
+      ['c1-1-1', 2, 'Carol', false],
+      ['c1-1-1-1', 2, 'Dave', false],
+      ['c2', 0, null, false],
+      ['orphan', 0, null, true],
+    ]);
+
+    // 环形引用不得死循环或丢失节点
+    const cyclic = [
+      { id: 'a', parentId: 'b', createdAt: '1', author: { name: 'A' } },
+      { id: 'b', parentId: 'a', createdAt: '2', author: { name: 'B' } },
+    ];
+    expect(buildCommentThread(cyclic).map((n) => n.comment.id)).toEqual(['a', 'b']);
   });
 });

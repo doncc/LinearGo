@@ -109,6 +109,7 @@ export interface LabelItem {
   name: string;
   color: string;
   scope?: string;
+  teamId?: string | null;
   isGroup?: boolean;
   retiredAt?: string | null;
 }

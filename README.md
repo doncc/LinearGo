@@ -2,7 +2,7 @@
 
 # LinearGo
 
-[![Release](https://img.shields.io/badge/release-v1.0.3-blue)](https://github.com/doncc/LinearGo/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.0.4-blue)](https://github.com/doncc/LinearGo/releases/latest)
 
 🇨🇳 [简体中文](#lang-zh) | 🇺🇸 [English](#lang-en) | 🇯🇵 [日本語](#lang-ja) | 🇰🇷 [한국어](#lang-ko) | 🇸🇦 [العربية](#lang-ar)
 
@@ -36,8 +36,8 @@ LinearGo 是一套面向小团队自托管的项目协作与工单管理系统�
 
 #### 从 Release 部署包快速启动
 
-1. 前往 [Releases 页面](https://github.com/doncc/LinearGo/releases/latest)下载 `v1.0.3` 的全部附件并放到同一个目录：
-   - `lineargo-app-v1.0.3.tar.gz`（应用镜像包）
+1. 前往 [Releases 页面](https://github.com/doncc/LinearGo/releases/latest)下载 `v1.0.4` 的全部附件并放到同一个目录：
+   - `lineargo-app-v1.0.4.tar.gz`（应用镜像包）
    - `docker-compose.yml`（启动配置）
    - `default.env.example`（配置模板）
    - `backup.sh`（一键备份脚本）
@@ -46,7 +46,7 @@ LinearGo 是一套面向小团队自托管的项目协作与工单管理系统�
 3. 导入应用镜像并启动服务：
 
 ```bash
-docker load -i lineargo-app-v1.0.3.tar.gz
+docker load -i lineargo-app-v1.0.4.tar.gz
 docker compose up -d
 ```
 
@@ -130,8 +130,8 @@ LinearGo is a self-hosted project collaboration and issue tracking system design
 
 #### Quick Start from Release Assets
 
-1. Download all `v1.0.3` assets from the [Releases page](https://github.com/doncc/LinearGo/releases/latest) into one folder:
-   - `lineargo-app-v1.0.3.tar.gz` (application image archive)
+1. Download all `v1.0.4` assets from the [Releases page](https://github.com/doncc/LinearGo/releases/latest) into one folder:
+   - `lineargo-app-v1.0.4.tar.gz` (application image archive)
    - `docker-compose.yml` (startup configuration)
    - `default.env.example` (configuration template)
    - `backup.sh` (backup script)
@@ -140,7 +140,7 @@ LinearGo is a self-hosted project collaboration and issue tracking system design
 3. Load the image and start the services:
 
 ```bash
-docker load -i lineargo-app-v1.0.3.tar.gz
+docker load -i lineargo-app-v1.0.4.tar.gz
 docker compose up -d
 ```
 
@@ -226,8 +226,8 @@ LinearGo は小規模チーム向けのセルフホスト型プロジェクト�
 
 #### Release パッケージからの起動手順
 
-1. [Releases ページ](https://github.com/doncc/LinearGo/releases/latest) から `v1.0.3` のファイルをすべてダウンロードし、同じフォルダに置きます:
-   - `lineargo-app-v1.0.3.tar.gz`（アプリイメージ）
+1. [Releases ページ](https://github.com/doncc/LinearGo/releases/latest) から `v1.0.4` のファイルをすべてダウンロードし、同じフォルダに置きます:
+   - `lineargo-app-v1.0.4.tar.gz`（アプリイメージ）
    - `docker-compose.yml`（起動設定）
    - `default.env.example`（設定テンプレート）
    - `backup.sh`（バックアップスクリプト）
@@ -236,7 +236,7 @@ LinearGo は小規模チーム向けのセルフホスト型プロジェクト�
 3. イメージを読み込んで起動します:
 
 ```bash
-docker load -i lineargo-app-v1.0.3.tar.gz
+docker load -i lineargo-app-v1.0.4.tar.gz
 docker compose up -d
 ```
 
@@ -322,8 +322,8 @@ LinearGo는 소규모 팀을 위한 자체 호스팅 프로젝트 협업 및 이
 
 #### Release 패키지로 빠른 시작
 
-1. [Releases 페이지](https://github.com/doncc/LinearGo/releases/latest)에서 `v1.0.3` 파일 전체를 받아 한 폴더에 둡니다:
-   - `lineargo-app-v1.0.3.tar.gz` (애플리케이션 이미지 패키지)
+1. [Releases 페이지](https://github.com/doncc/LinearGo/releases/latest)에서 `v1.0.4` 파일 전체를 받아 한 폴더에 둡니다:
+   - `lineargo-app-v1.0.4.tar.gz` (애플리케이션 이미지 패키지)
    - `docker-compose.yml` (실행 설정)
    - `default.env.example` (설정 템플릿)
    - `backup.sh` (백업 스크립트)
@@ -332,7 +332,7 @@ LinearGo는 소규모 팀을 위한 자체 호스팅 프로젝트 협업 및 이
 3. 이미지를 불러온 후 서비스를 시작합니다:
 
 ```bash
-docker load -i lineargo-app-v1.0.3.tar.gz
+docker load -i lineargo-app-v1.0.4.tar.gz
 docker compose up -d
 ```
 
@@ -420,8 +420,8 @@ LinearGo هو نظام إدارة مشاريع وتتبع مهام ذاتي ال
 
 #### البدء السريع من حزمة الإصدار (Release)
 
-1. نزّل جميع ملفات الإصدار `v1.0.3` من [صفحة الإصدارات](https://github.com/doncc/LinearGo/releases/latest) وضعها في مجلد واحد:
-   - `lineargo-app-v1.0.3.tar.gz` (أرشيف صورة التطبيق)
+1. نزّل جميع ملفات الإصدار `v1.0.4` من [صفحة الإصدارات](https://github.com/doncc/LinearGo/releases/latest) وضعها في مجلد واحد:
+   - `lineargo-app-v1.0.4.tar.gz` (أرشيف صورة التطبيق)
    - `docker-compose.yml` (إعداد التشغيل)
    - `default.env.example` (قالب الإعدادات)
    - `backup.sh` (سكربت النسخ الاحتياطي)
@@ -430,7 +430,7 @@ LinearGo هو نظام إدارة مشاريع وتتبع مهام ذاتي ال
 3. حمّل الصورة وشغّل الخدمة:
 
 ```bash
-docker load -i lineargo-app-v1.0.3.tar.gz
+docker load -i lineargo-app-v1.0.4.tar.gz
 docker compose up -d
 ```
 

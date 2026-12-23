@@ -4,10 +4,13 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Clock,
   Paperclip,
   Pencil,
+  Plus,
+  Reply,
   RotateCcw,
   Send,
   Trash2,
@@ -18,15 +21,18 @@ import {
   formatShortDate,
   PRIORITY_OPTIONS,
   type IssueItem,
+  type LabelItem,
   type TeamItem,
   type UserItem,
 } from '../lib/api';
+import { buildCommentThread, filterSelectableIssueLabels } from '../lib/issueDisplayHelper';
 import { MarkdownContent } from './MarkdownContent';
 
 interface DetailedIssue extends IssueItem {
   children: IssueItem[];
   comments: Array<{
     id: string;
+    parentId?: string | null;
     body: string;
     resolved: boolean;
     createdAt: string;
@@ -68,6 +74,7 @@ export function IssueDrawer({
   teams,
   users,
   projects,
+  issueLabels,
   onClose,
   onChanged,
   onOpenIssue,
@@ -76,6 +83,7 @@ export function IssueDrawer({
   teams: TeamItem[];
   users: UserItem[];
   projects: Array<{ id: string; name: string }>;
+  issueLabels: LabelItem[];
   onClose: () => void;
   onChanged: () => void;
   onOpenIssue: (id: string) => void;
@@ -89,6 +97,8 @@ export function IssueDrawer({
   const [descTab, setDescTab] = useState<'edit' | 'preview'>('edit');
   const [commentText, setCommentText] = useState('');
   const [commentTab, setCommentTab] = useState<'edit' | 'preview'>('edit');
+  const [replyTo, setReplyTo] = useState<{ id: string; authorName: string } | null>(null);
+  const [labelMenuOpen, setLabelMenuOpen] = useState(false);
   const [subTitle, setSubTitle] = useState('');
   const [remindAt, setRemindAt] = useState('');
   const [uploading, setUploading] = useState(false);
@@ -97,6 +107,8 @@ export function IssueDrawer({
   const [drawerWidth, setDrawerWidth] = useState(() => readStoredDrawerWidth());
   const [resizing, setResizing] = useState(false);
   const latestWidthRef = useRef(drawerWidth);
+  const labelMenuRef = useRef<HTMLDivElement | null>(null);
+  const commentInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   async function load() {
     if (!issueId) return;
@@ -118,8 +130,33 @@ export function IssueDrawer({
     setEditingDesc(false);
     setDescTab('edit');
     setCommentTab('edit');
+    setReplyTo(null);
+    setLabelMenuOpen(false);
     load();
   }, [issueId]);
+
+  useEffect(() => {
+    if (!labelMenuOpen) return;
+    function handleOutside(e: MouseEvent) {
+      if (labelMenuRef.current && !labelMenuRef.current.contains(e.target as Node)) {
+        setLabelMenuOpen(false);
+      }
+    }
+    function handleEsc(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        // 捕获阶段拦截 Escape，避免同时触发全局监听把整张抽屉一并关掉
+        e.preventDefault();
+        e.stopPropagation();
+        setLabelMenuOpen(false);
+      }
+    }
+    window.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc, true);
+    return () => {
+      window.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc, true);
+    };
+  }, [labelMenuOpen]);
 
   useEffect(() => {
     function handleResize() {
@@ -202,14 +239,33 @@ export function IssueDrawer({
     try {
       await api(`/api/issues/${detail.id}/comments`, {
         method: 'POST',
-        body: JSON.stringify({ body: commentText.trim() }),
+        body: JSON.stringify({
+          body: commentText.trim(),
+          ...(replyTo ? { parentId: replyTo.id } : {}),
+        }),
       });
       setCommentText('');
       setCommentTab('edit');
+      setReplyTo(null);
       await load();
     } catch (err) {
       setError((err as Error).message);
     }
+  }
+
+  async function toggleIssueLabel(labelId: string, currentlyAttached: boolean) {
+    // 走增量增删接口，避免并发编辑覆盖其他标签
+    await patchIssue({
+      labels: [{ type: currentlyAttached ? 'remove' : 'add', ids: [labelId] }],
+    });
+  }
+
+  function startReply(commentId: string, authorName: string) {
+    setReplyTo({ id: commentId, authorName });
+    setCommentTab('edit');
+    requestAnimationFrame(() => {
+      commentInputRef.current?.focus();
+    });
   }
 
   async function handleComment(e: React.FormEvent) {
@@ -472,6 +528,88 @@ export function IssueDrawer({
               </label>
             </div>
 
+            {/* 标签展示与增量增删 */}
+            <div className="flex flex-wrap items-center gap-1.5 text-[12px]" ref={labelMenuRef}>
+              <span className="mr-1 shrink-0" style={{ color: 'var(--text-muted)' }}>标签</span>
+              {detail.labels.length === 0 ? (
+                <span className="text-[11px] mr-1" style={{ color: 'var(--text-muted)' }}>暂无标签</span>
+              ) : (
+                detail.labels.map((l) => (
+                  <span
+                    key={l.id}
+                    className="h-6 pl-2 pr-1 rounded-md text-[11px] inline-flex items-center gap-1"
+                    style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text-secondary)' }}
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: l.color }} />
+                    <span>{l.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleIssueLabel(l.id, true)}
+                      title={`移除标签 ${l.name}`}
+                      aria-label={`移除标签 ${l.name}`}
+                      className="p-0.5 rounded hover:opacity-80 cursor-pointer bg-transparent border-0 inline-flex items-center"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))
+              )}
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setLabelMenuOpen((open) => !open)}
+                  className="h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                  style={{ background: 'transparent', border: '1px dashed var(--border-strong)', color: 'var(--text-muted)' }}
+                >
+                  <Plus size={11} />
+                  添加标签
+                </button>
+                {labelMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="选择工单标签"
+                    className="absolute left-0 top-7 z-30 w-48 max-h-56 overflow-y-auto rounded-lg p-1 shadow-lg"
+                    style={{ background: 'var(--surface)', border: '1px solid var(--border-strong)' }}
+                  >
+                    {(() => {
+                      const selectable = filterSelectableIssueLabels(issueLabels, detail.teamId);
+                      const attachedIds = new Set(detail.labels.map((lb) => lb.id));
+                      if (selectable.length === 0) {
+                        return (
+                          <div className="px-2.5 py-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            暂无可选标签
+                          </div>
+                        );
+                      }
+                      return selectable.map((opt) => {
+                        const checked = attachedIds.has(opt.id);
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => toggleIssueLabel(opt.id, checked)}
+                            className="w-full px-2 py-1.5 rounded-md text-[12px] flex items-center justify-between gap-2 text-left cursor-pointer border-0"
+                            style={{
+                              background: checked ? 'var(--surface-raised)' : 'transparent',
+                              color: 'var(--text)',
+                            }}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <span className="w-2 h-2 rounded-full shrink-0" style={{ background: opt.color }} />
+                              <span className="truncate">{opt.name}</span>
+                            </span>
+                            {checked && <Check size={12} style={{ color: 'var(--accent)' }} />}
+                          </button>
+                        );
+                      });
+                    })()}
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* 描述（阅读态格式化渲染 Markdown，点击编辑切换） */}
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -678,43 +816,88 @@ export function IssueDrawer({
               </div>
             </div>
 
-            {/* 评论讨论串 */}
+            {/* 评论讨论串（支持父子线程缩进与网页回复） */}
             <div className="space-y-3 pt-3" style={{ borderTop: '1px solid var(--border)' }}>
               <div className="text-[12px] font-medium">评论（{detail.comments.length}）</div>
-              {detail.comments.map((c) => (
-                <div
-                  key={c.id}
-                  className="p-3 rounded-lg space-y-1.5"
-                  style={{
-                    background: 'var(--surface-raised)',
-                    border: '1px solid var(--border)',
-                    opacity: c.resolved ? 0.65 : 1,
-                  }}
-                >
-                  <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    <span>{c.author?.name || '成员'} · {formatShortDate(c.createdAt)}</span>
+              {buildCommentThread(detail.comments).map(({ comment: c, depth, replyToName, parentMissing }) => {
+                const authorName = c.author?.name || '成员';
+                const indentClass = depth === 1 ? 'ml-5 pl-3 border-l-2' : depth >= 2 ? 'ml-9 pl-3 border-l-2' : '';
+                return (
+                  <div
+                    key={c.id}
+                    className={indentClass}
+                    style={depth > 0 ? { borderColor: 'var(--border-strong)' } : undefined}
+                  >
+                    <div
+                      className="p-3 rounded-lg space-y-1.5"
+                      style={{
+                        background: 'var(--surface-raised)',
+                        border: '1px solid var(--border)',
+                        opacity: c.resolved ? 0.65 : 1,
+                      }}
+                    >
+                      {(replyToName || parentMissing) && (
+                        <div className="text-[11px] flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
+                          <Reply size={11} />
+                          <span>{parentMissing ? '回复的评论已删除' : `回复 ${replyToName}`}</span>
+                        </div>
+                      )}
+                      <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        <span>{authorName} · {formatShortDate(c.createdAt)}</span>
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startReply(c.id, authorName)}
+                            className="flex items-center gap-1 cursor-pointer bg-transparent border-0"
+                            style={{ color: replyTo?.id === c.id ? 'var(--accent)' : 'var(--text-muted)' }}
+                          >
+                            <Reply size={12} />
+                            回复
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api(`/api/comments/${c.id}/resolve`, {
+                                method: 'POST',
+                                body: JSON.stringify({ resolved: !c.resolved }),
+                              });
+                              await load();
+                            }}
+                            className="flex items-center gap-1 cursor-pointer bg-transparent border-0"
+                            style={{ color: c.resolved ? 'var(--success)' : 'var(--text-muted)' }}
+                          >
+                            <CheckCircle2 size={12} />
+                            {c.resolved ? '已解决' : '标记解决'}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="md-surface-nested">
+                        <MarkdownContent content={c.body} compact />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+              <form onSubmit={handleComment} className="space-y-2">
+                {replyTo && (
+                  <div
+                    className="flex items-center justify-between px-2.5 py-1.5 rounded-md text-[11px]"
+                    style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text-secondary)' }}
+                  >
+                    <span className="flex items-center gap-1">
+                      <Reply size={11} />
+                      正在回复 {replyTo.authorName}
+                    </span>
                     <button
                       type="button"
-                      onClick={async () => {
-                        await api(`/api/comments/${c.id}/resolve`, {
-                          method: 'POST',
-                          body: JSON.stringify({ resolved: !c.resolved }),
-                        });
-                        await load();
-                      }}
-                      className="flex items-center gap-1 cursor-pointer bg-transparent border-0"
-                      style={{ color: c.resolved ? 'var(--success)' : 'var(--text-muted)' }}
+                      onClick={() => setReplyTo(null)}
+                      className="cursor-pointer bg-transparent border-0"
+                      style={{ color: 'var(--text-muted)' }}
                     >
-                      <CheckCircle2 size={12} />
-                      {c.resolved ? '已解决' : '标记解决'}
+                      取消
                     </button>
                   </div>
-                  <div className="md-surface-nested">
-                    <MarkdownContent content={c.body} compact />
-                  </div>
-                </div>
-              ))}
-              <form onSubmit={handleComment} className="space-y-2">
+                )}
                 <div className="flex items-center justify-between">
                   <div className="flex gap-0.5 p-0.5 rounded-md" style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)' }}>
                     {(['edit', 'preview'] as const).map((tabId) => (
@@ -736,6 +919,7 @@ export function IssueDrawer({
                 </div>
                 {commentTab === 'edit' ? (
                   <textarea
+                    ref={commentInputRef}
                     value={commentText}
                     onChange={(e) => setCommentText(e.target.value)}
                     onKeyDown={(e) => {
@@ -745,7 +929,7 @@ export function IssueDrawer({
                       }
                     }}
                     rows={3}
-                    placeholder="发表评论（支持 Markdown）"
+                    placeholder={replyTo ? `回复 ${replyTo.authorName}（支持 Markdown）` : '发表评论（支持 Markdown）'}
                     className="w-full p-2.5 rounded-md text-[12px] resize-y"
                     style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text)' }}
                   />
