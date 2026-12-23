@@ -37,6 +37,18 @@ import {
   parseActivityInclude,
   type TimelineEntry,
 } from './activityHelper.js';
+import { filterAndPaginateTeams, filterSortAndPaginateUsers } from './directoryHelper.js';
+import {
+  assertEntityAccessForComment,
+  assertIssueAccess,
+  assertProjectAccess,
+  assertTeamAccess,
+  canAccessTeam,
+  canAccessUser,
+  getAccessibleProjectIds,
+  getAccessibleTeamIds,
+  getAccessibleUserIds,
+} from './accessHelper.js';
 import {
   resolveCycleId,
   resolveIssueId,
@@ -55,30 +67,97 @@ export async function getCurrentUser(ctx: AuthContext) {
   return sanitizeUser(u);
 }
 
-export async function listUsers(ctx: AuthContext, input?: { includeInactive?: boolean }) {
+export async function listUsers(ctx: AuthContext, input?: Record<string, unknown>) {
+  const includeInactive = Boolean(input?.includeInactive);
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  const accessibleUserIds = await getAccessibleUserIds(ctx, accessibleTeamIds);
+
   const rows = await db
     .select()
     .from(users)
     .where(
-      input?.includeInactive
+      includeInactive
         ? eq(users.workspaceId, ctx.workspaceId)
         : and(eq(users.workspaceId, ctx.workspaceId), eq(users.active, true), isNull(users.deletedAt))
     )
     .orderBy(asc(users.createdAt));
-  return rows.map(sanitizeUser);
+
+  // 非管理员仅可见本人及同处已分配团队的成员，严禁跨团队探测成员
+  const scopedRows = accessibleUserIds === null ? rows : rows.filter((u) => canAccessUser(accessibleUserIds, u.id));
+
+  let memberUserIds: Set<string> | null = null;
+  if (input?.team !== undefined && input.team !== null && input.team !== '') {
+    const teamId = await resolveTeamId(ctx.workspaceId, input.team);
+    if (teamId) {
+      await assertTeamAccess(ctx, teamId, '无权查看该团队成员');
+      const members = await db
+        .select({ userId: teamMembers.userId })
+        .from(teamMembers)
+        .where(eq(teamMembers.teamId, teamId));
+      memberUserIds = new Set(members.map((m) => m.userId));
+    } else {
+      memberUserIds = new Set();
+    }
+  }
+
+  return filterSortAndPaginateUsers(scopedRows.map(sanitizeUser), {
+    query: input?.query,
+    orderBy: input?.orderBy,
+    select: input?.select,
+    limit: input?.limit,
+    skip: input?.skip,
+    paginate: Boolean(input?.paginate),
+    memberUserIds,
+  });
 }
 
 // ============== 2. 团队与成员 ==============
-export async function listTeams(ctx: AuthContext, input?: { includeArchived?: boolean }) {
+export async function listTeams(ctx: AuthContext, input?: Record<string, unknown>) {
+  const includeArchived = Boolean(input?.includeArchived || input?.includeRetired);
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  if (accessibleTeamIds !== null && accessibleTeamIds.size === 0) {
+    return [];
+  }
+
   const rows = await db
     .select()
     .from(teams)
     .where(
-      input?.includeArchived
+      includeArchived
         ? eq(teams.workspaceId, ctx.workspaceId)
         : and(eq(teams.workspaceId, ctx.workspaceId), isNull(teams.archivedAt))
     )
     .orderBy(asc(teams.createdAt));
+
+  const scopedRows = accessibleTeamIds === null ? rows : rows.filter((t) => canAccessTeam(accessibleTeamIds, t.id));
+
+  let ownerTeamIds: Set<string> | null = null;
+  if (Array.isArray(input?.owners)) {
+    const ownerUserIds = input.owners
+      .map((item) => unwrapRef(item)?.id)
+      .filter((id): id is string => Boolean(id));
+    if (ownerUserIds.length === 0) {
+      ownerTeamIds = new Set();
+    } else {
+      // 仅匹配活跃、未软删且显式具备团队 owner 角色的成员所属团队（工作区管理员不计入）
+      const ownerRows = await db
+        .select({ teamId: teamMembers.teamId })
+        .from(teamMembers)
+        .innerJoin(users, eq(teamMembers.userId, users.id))
+        .innerJoin(teams, eq(teamMembers.teamId, teams.id))
+        .where(
+          and(
+            eq(teams.workspaceId, ctx.workspaceId),
+            eq(teamMembers.role, 'owner'),
+            inArray(teamMembers.userId, ownerUserIds),
+            eq(users.active, true),
+            isNull(users.deletedAt)
+          )
+        );
+      ownerTeamIds = new Set(ownerRows.map((r) => r.teamId));
+    }
+  }
+
   const stateRows = await db.select().from(workflowStates).orderBy(asc(workflowStates.position));
   const statesByTeam = new Map<string, typeof stateRows>();
   for (const s of stateRows) {
@@ -86,11 +165,21 @@ export async function listTeams(ctx: AuthContext, input?: { includeArchived?: bo
     arr.push(s);
     statesByTeam.set(s.teamId, arr);
   }
-  return rows.map((t) => ({
+
+  const hydrated = scopedRows.map((t) => ({
     ...t,
     private: t.isPrivate,
     states: statesByTeam.get(t.id) || [],
   }));
+
+  return filterAndPaginateTeams(hydrated, {
+    query: input?.query,
+    select: input?.select,
+    limit: input?.limit,
+    skip: input?.skip,
+    paginate: Boolean(input?.paginate),
+    ownerTeamIds,
+  });
 }
 
 export async function createTeam(ctx: AuthContext, input: Record<string, unknown>) {
@@ -147,6 +236,7 @@ export async function updateTeam(ctx: AuthContext, input: Record<string, unknown
   requireWrite(ctx);
   const teamId = await resolveTeamId(ctx.workspaceId, input.team || input.id);
   if (!teamId) throw new HttpError(400, '缺少团队标识');
+  await assertTeamAccess(ctx, teamId, '无权修改该团队');
 
   return db.transaction(async (tx) => {
     const [current] = await tx.select().from(teams).where(eq(teams.id, teamId)).limit(1);
@@ -202,6 +292,7 @@ export async function updateTeam(ctx: AuthContext, input: Record<string, unknown
 export async function listTeamMembers(ctx: AuthContext, input: Record<string, unknown>) {
   const teamId = await resolveTeamId(ctx.workspaceId, input.team || input.teamId || input.id);
   if (!teamId) throw new HttpError(400, '缺少团队标识');
+  await assertTeamAccess(ctx, teamId, '无权查看该团队成员');
   const rows = await db
     .select({ member: teamMembers, user: users })
     .from(teamMembers)
@@ -218,6 +309,7 @@ export async function listTeamMembers(ctx: AuthContext, input: Record<string, un
 export async function addTeamMember(ctx: AuthContext, input: Record<string, unknown>) {
   requireWrite(ctx);
   const teamId = await resolveTeamId(ctx.workspaceId, input.team || input.teamId);
+  if (teamId) await assertTeamAccess(ctx, teamId, '无权操作该团队成员');
   const userId = await resolveUserId(ctx.workspaceId, input.user || input.userId || input.email);
   if (!teamId || !userId) throw new HttpError(400, '缺少团队或成员参数');
   const role = input.role === 'owner' || input.isOwner === true ? 'owner' : 'member';
@@ -248,7 +340,8 @@ export async function bulkAddTeamMember(ctx: AuthContext, input: Record<string, 
 export async function updateTeamMemberRole(ctx: AuthContext, input: Record<string, unknown>) {
   requireWrite(ctx);
   const teamId = await resolveTeamId(ctx.workspaceId, input.team || input.teamId);
-  const userId = await resolveUserId(ctx.workspaceId, input.user || input.userId);
+  if (teamId) await assertTeamAccess(ctx, teamId, '无权操作该团队成员');
+  const userId = await resolveUserId(ctx.workspaceId, input.user || input.userId || input.email);
   if (!teamId || !userId) throw new HttpError(400, '缺少团队或成员参数');
   const role = input.role === 'owner' || input.isOwner === true ? 'owner' : 'member';
   const [updated] = await db
@@ -263,7 +356,8 @@ export async function updateTeamMemberRole(ctx: AuthContext, input: Record<strin
 export async function removeTeamMember(ctx: AuthContext, input: Record<string, unknown>) {
   requireWrite(ctx);
   const teamId = await resolveTeamId(ctx.workspaceId, input.team || input.teamId);
-  const userId = await resolveUserId(ctx.workspaceId, input.user || input.userId);
+  if (teamId) await assertTeamAccess(ctx, teamId, '无权操作该团队成员');
+  const userId = await resolveUserId(ctx.workspaceId, input.user || input.userId || input.email);
   if (!teamId || !userId) throw new HttpError(400, '缺少团队或成员参数');
   await db.delete(teamMembers).where(and(eq(teamMembers.teamId, teamId), eq(teamMembers.userId, userId)));
   return { ok: true, teamId, userId };
@@ -389,8 +483,13 @@ export async function getIssueByIdOrIdent(ctx: AuthContext, idOrIdent: string) {
     .where(and(eq(issues.id, issueId), eq(issues.workspaceId, ctx.workspaceId)))
     .limit(1);
   if (!row) throw new HttpError(404, '工单不存在');
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  if (!canAccessTeam(accessibleTeamIds, row.teamId)) {
+    throw new HttpError(403, '无权访问该工单');
+  }
   const [hydrated] = await hydrateIssues([row]);
-  const childrenRows = await db.select().from(issues).where(eq(issues.parentId, row.id)).orderBy(asc(issues.sortOrder));
+  const rawChildren = await db.select().from(issues).where(eq(issues.parentId, row.id)).orderBy(asc(issues.sortOrder));
+  const childrenRows = accessibleTeamIds === null ? rawChildren : rawChildren.filter((c) => canAccessTeam(accessibleTeamIds, c.teamId));
   const commentRows = await db
     .select()
     .from(comments)
@@ -429,19 +528,26 @@ export async function createIssue(ctx: AuthContext, input: Record<string, unknow
   const title = String(input.title || '').trim();
   if (!title) throw new HttpError(400, '工单标题不能为空');
 
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
   let teamId: string | null = null;
   if (input.team) {
     teamId = await resolveTeamId(ctx.workspaceId, input.team);
+    await assertTeamAccess(ctx, teamId, '无权在该团队新建工单');
   } else {
-    const [firstTeam] = await db
+    const teamRows = await db
       .select({ id: teams.id })
       .from(teams)
       .where(and(eq(teams.workspaceId, ctx.workspaceId), isNull(teams.archivedAt)))
-      .orderBy(asc(teams.createdAt))
-      .limit(1);
-    teamId = firstTeam?.id || null;
+      .orderBy(asc(teams.createdAt));
+    const allowedTeam = accessibleTeamIds === null ? teamRows[0] : teamRows.find((t) => accessibleTeamIds.has(t.id));
+    teamId = allowedTeam?.id || null;
   }
-  if (!teamId) throw new HttpError(400, '请先创建一个团队再建工单');
+  if (!teamId) {
+    throw new HttpError(
+      accessibleTeamIds !== null ? 403 : 400,
+      accessibleTeamIds !== null ? '当前账号尚未被分配到任何团队，无法新建工单' : '请先创建一个团队再建工单'
+    );
+  }
 
   const stateId =
     (input.state ? await resolveStateId(teamId, input.state) : null) ||
@@ -458,7 +564,9 @@ export async function createIssue(ctx: AuthContext, input: Record<string, unknow
   const assigneeId = input.assignee ? await resolveUserId(ctx.workspaceId, input.assignee) : null;
   const delegateId = input.delegate ? await resolveUserId(ctx.workspaceId, input.delegate) : null;
   const parentId = input.parent ? await resolveIssueId(input.parent) : null;
+  if (parentId) await assertIssueAccess(ctx, parentId, '无权关联该父工单');
   const projectId = input.project ? await resolveProjectId(ctx.workspaceId, input.project) : null;
+  if (projectId) await assertProjectAccess(ctx, projectId, '无权关联该项目');
   const milestoneId = input.milestone ? await resolveMilestoneId(projectId, input.milestone) : null;
   const cycleId = input.cycle ? await resolveCycleId(teamId, input.cycle) : null;
   const labelIds = await resolveLabelIds(ctx.workspaceId, 'issue', teamId, input.labels);
@@ -583,8 +691,18 @@ export async function createIssue(ctx: AuthContext, input: Record<string, unknow
 }
 
 export async function listIssues(ctx: AuthContext, input: Record<string, unknown>) {
+  const skip = typeof input.skip === 'number' ? Math.max(0, input.skip) : 0;
+  const limit = typeof input.limit === 'number' ? Math.min(500, Math.max(1, input.limit)) : 50;
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  if (accessibleTeamIds !== null && accessibleTeamIds.size === 0) {
+    return { nodes: [], total: 0, skip, limit };
+  }
+
   const archiveMode = (input.archiveMode as ArchiveMode) || 'active';
   const conds = [eq(issues.workspaceId, ctx.workspaceId)];
+  if (accessibleTeamIds !== null) {
+    conds.push(inArray(issues.teamId, [...accessibleTeamIds]));
+  }
   if (archiveMode === 'active') {
     conds.push(isNull(issues.archivedAt), isNull(issues.trashedAt));
   } else if (archiveMode === 'archived') {
@@ -597,9 +715,16 @@ export async function listIssues(ctx: AuthContext, input: Record<string, unknown
   const view = input.view as Record<string, unknown> | undefined;
   if (view && typeof view === 'object') {
     if (view.type === 'Team' && view.teamId) {
-      conds.push(eq(issues.teamId, String(view.teamId)));
+      const tid = String(view.teamId);
+      if (!canAccessTeam(accessibleTeamIds, tid)) return { nodes: [], total: 0, skip, limit };
+      conds.push(eq(issues.teamId, tid));
     } else if (view.type === 'Project' && view.projectId) {
-      conds.push(eq(issues.projectId, String(view.projectId)));
+      const pid = String(view.projectId);
+      const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
+      if (accessibleProjectIds !== null && !accessibleProjectIds.has(pid)) {
+        return { nodes: [], total: 0, skip, limit };
+      }
+      conds.push(eq(issues.projectId, pid));
     } else if (view.type === 'Cycle' && view.cycleId) {
       conds.push(eq(issues.cycleId, String(view.cycleId)));
     } else if (view.type === 'User' && view.userId) {
@@ -610,8 +735,17 @@ export async function listIssues(ctx: AuthContext, input: Record<string, unknown
   }
 
   // 显式快捷筛选字段（供 REST 与前端使用）
-  if (typeof input.teamId === 'string' && input.teamId) conds.push(eq(issues.teamId, input.teamId));
-  if (typeof input.projectId === 'string' && input.projectId) conds.push(eq(issues.projectId, input.projectId));
+  if (typeof input.teamId === 'string' && input.teamId) {
+    if (!canAccessTeam(accessibleTeamIds, input.teamId)) return { nodes: [], total: 0, skip, limit };
+    conds.push(eq(issues.teamId, input.teamId));
+  }
+  if (typeof input.projectId === 'string' && input.projectId) {
+    const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
+    if (accessibleProjectIds !== null && !accessibleProjectIds.has(input.projectId)) {
+      return { nodes: [], total: 0, skip, limit };
+    }
+    conds.push(eq(issues.projectId, input.projectId));
+  }
   if (typeof input.cycleId === 'string' && input.cycleId) conds.push(eq(issues.cycleId, input.cycleId));
   if (typeof input.stateId === 'string' && input.stateId) conds.push(eq(issues.stateId, input.stateId));
   if (typeof input.assigneeId === 'string' && input.assigneeId) conds.push(eq(issues.assigneeId, input.assigneeId));
@@ -649,8 +783,6 @@ export async function listIssues(ctx: AuthContext, input: Record<string, unknown
   }
 
   const total = items.length;
-  const skip = typeof input.skip === 'number' ? Math.max(0, input.skip) : 0;
-  const limit = typeof input.limit === 'number' ? Math.min(500, Math.max(1, input.limit)) : 50;
   const sliced = items.slice(skip, skip + limit);
   const select = input.select as Record<string, unknown> | undefined;
   // 仅当调用方在 select 中显式请求 comments 时，才对最终分页切片按需批量查评论，避免拖慢列表页
@@ -671,6 +803,7 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
   requireWrite(ctx);
   const issueId = await resolveIssueId(input.issue || input.id || input.identifier);
   if (!issueId) throw new HttpError(400, '缺少工单标识');
+  await assertIssueAccess(ctx, issueId, '无权修改该工单');
 
   const updated = await db.transaction(async (tx) => {
     const [current] = await tx.select().from(issues).where(eq(issues.id, issueId)).limit(1);
@@ -682,6 +815,7 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
     if (input.team !== undefined) {
       const nextTeam = await resolveTeamId(ctx.workspaceId, input.team);
       if (nextTeam && nextTeam !== current.teamId) {
+        await assertTeamAccess(ctx, nextTeam, '无权将工单移动到该团队');
         const { number, identifier } = await allocateIssueIdentifier(tx, nextTeam);
         await tx
           .insert(issueIdentifierAliases)
@@ -714,10 +848,14 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
       patch.delegateId = input.delegate === null ? null : await resolveUserId(ctx.workspaceId, input.delegate);
     }
     if (input.parent !== undefined) {
-      patch.parentId = input.parent === null ? null : await resolveIssueId(input.parent);
+      const nextParentId = input.parent === null ? null : await resolveIssueId(input.parent);
+      if (nextParentId) await assertIssueAccess(ctx, nextParentId, '无权关联该父工单');
+      patch.parentId = nextParentId;
     }
     if (input.project !== undefined) {
-      patch.projectId = input.project === null ? null : await resolveProjectId(ctx.workspaceId, input.project);
+      const nextProjectId = input.project === null ? null : await resolveProjectId(ctx.workspaceId, input.project);
+      if (nextProjectId) await assertProjectAccess(ctx, nextProjectId, '无权将工单关联到该项目');
+      patch.projectId = nextProjectId;
     }
     if (input.milestone !== undefined) {
       const pid = (patch.projectId as string | null) ?? current.projectId;
@@ -816,14 +954,22 @@ export async function deleteIssue(ctx: AuthContext, input: Record<string, unknow
   requireWrite(ctx);
   const issueId = await resolveIssueId(input.issue || input.id || input.identifier);
   if (!issueId) throw new HttpError(400, '缺少工单标识');
+  await assertIssueAccess(ctx, issueId, '无权删除该工单');
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
   const now = new Date();
   return db.transaction(async (tx) => {
     const ids = [issueId];
-    // 收集子孙工单
+    // 收集可访问团队内的子孙工单
     let frontier = [issueId];
     while (frontier.length > 0) {
-      const children = await tx.select({ id: issues.id }).from(issues).where(inArray(issues.parentId, frontier));
-      const next = children.map((c) => c.id).filter((cid) => !ids.includes(cid));
+      const children = await tx
+        .select({ id: issues.id, teamId: issues.teamId })
+        .from(issues)
+        .where(inArray(issues.parentId, frontier));
+      const next = children
+        .filter((c) => canAccessTeam(accessibleTeamIds, c.teamId))
+        .map((c) => c.id)
+        .filter((cid) => !ids.includes(cid));
       ids.push(...next);
       frontier = next;
     }
@@ -844,13 +990,21 @@ export async function restoreIssue(ctx: AuthContext, input: Record<string, unkno
   requireWrite(ctx);
   const issueId = await resolveIssueId(input.issue || input.id || input.identifier);
   if (!issueId) throw new HttpError(400, '缺少工单标识');
+  await assertIssueAccess(ctx, issueId, '无权恢复该工单');
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
   const now = new Date();
   return db.transaction(async (tx) => {
     const ids = [issueId];
     let frontier = [issueId];
     while (frontier.length > 0) {
-      const children = await tx.select({ id: issues.id }).from(issues).where(inArray(issues.parentId, frontier));
-      const next = children.map((c) => c.id).filter((cid) => !ids.includes(cid));
+      const children = await tx
+        .select({ id: issues.id, teamId: issues.teamId })
+        .from(issues)
+        .where(inArray(issues.parentId, frontier));
+      const next = children
+        .filter((c) => canAccessTeam(accessibleTeamIds, c.teamId))
+        .map((c) => c.id)
+        .filter((cid) => !ids.includes(cid));
       ids.push(...next);
       frontier = next;
     }
@@ -895,15 +1049,24 @@ export async function queryIssueActivity(ctx: AuthContext, input: Record<string,
     }
   }
 
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
   const candidateIds = [...new Set(resolved.map((r) => r.issueId).filter((id): id is string => Boolean(id)))];
   const issueRows =
     candidateIds.length > 0
       ? await db
-          .select({ id: issues.id, identifier: issues.identifier, title: issues.title })
+          .select({ id: issues.id, identifier: issues.identifier, title: issues.title, teamId: issues.teamId })
           .from(issues)
           .where(and(eq(issues.workspaceId, ctx.workspaceId), inArray(issues.id, candidateIds)))
       : [];
-  const issueMap = new Map(issueRows.map((r) => [r.id, r]));
+  const deniedIds = new Set(issueRows.filter((r) => !canAccessTeam(accessibleTeamIds, r.teamId)).map((r) => r.id));
+  if (!isBatch && deniedIds.size > 0) {
+    throw new HttpError(403, '无权访问该工单活动');
+  }
+  const issueMap = new Map(
+    issueRows
+      .filter((r) => canAccessTeam(accessibleTeamIds, r.teamId))
+      .map((r) => [r.id, { id: r.id, identifier: r.identifier, title: r.title }])
+  );
   const validIds = [...issueMap.keys()];
 
   const allUsers = await db.select().from(users);
@@ -999,19 +1162,26 @@ export async function suggestIssueProperties(ctx: AuthContext, input: Record<str
   if (field === 'team') return { options: filterBy(await listTeams(ctx), ['name', 'key']) };
   if (field === 'assignee' || field === 'delegate' || field === 'user') return { options: filterBy(await listUsers(ctx), ['name', 'email']) };
   if (field === 'project') {
+    const accessibleProjectIds = await getAccessibleProjectIds(ctx);
     const projs = await db.select().from(projects).where(and(eq(projects.workspaceId, ctx.workspaceId), isNull(projects.trashedAt)));
-    return { options: filterBy(projs, ['name', 'slug']) };
+    const visible = accessibleProjectIds === null ? projs : projs.filter((p) => accessibleProjectIds.has(p.id));
+    return { options: filterBy(visible, ['name', 'slug']) };
   }
   if (field === 'label' || field === 'labels') {
+    const accessibleTeamIds = await getAccessibleTeamIds(ctx);
     const lbs = await db
       .select()
       .from(labels)
       .where(and(eq(labels.workspaceId, ctx.workspaceId), eq(labels.scope, 'issue'), isNull(labels.deletedAt), isNull(labels.retiredAt)));
-    return { options: filterBy(lbs, ['name']) };
+    const visible =
+      accessibleTeamIds === null ? lbs : lbs.filter((l) => !l.teamId || accessibleTeamIds.has(l.teamId));
+    return { options: filterBy(visible, ['name']) };
   }
   if (field === 'state') {
+    const accessibleTeamIds = await getAccessibleTeamIds(ctx);
     const st = await db.select().from(workflowStates);
-    return { options: filterBy(st, ['name', 'type']) };
+    const visible = accessibleTeamIds === null ? st : st.filter((s) => accessibleTeamIds.has(s.teamId));
+    return { options: filterBy(visible, ['name', 'type']) };
   }
   if (field === 'cycle') {
     const cy = await db.select().from(cycles).where(isNull(cycles.archivedAt));
@@ -1050,6 +1220,7 @@ export async function postComment(ctx: AuthContext, input: Record<string, unknow
     }
   }
   if (!entityId) throw new HttpError(400, '请指定评论挂载的对象');
+  await assertEntityAccessForComment(ctx, entityType, entityId);
 
   return db.transaction(async (tx) => {
     const [row] = await tx
@@ -1079,12 +1250,14 @@ export async function editComment(ctx: AuthContext, input: Record<string, unknow
   requireWrite(ctx);
   const id = unwrapRef(input.comment || input.id)?.id;
   if (!id) throw new HttpError(400, '缺少评论 ID');
+  const [existing] = await db.select().from(comments).where(eq(comments.id, id)).limit(1);
+  if (!existing) throw new HttpError(404, '评论不存在');
+  await assertEntityAccessForComment(ctx, existing.entityType, existing.entityId);
   const [row] = await db
     .update(comments)
     .set({ body: String(input.body || ''), updatedAt: new Date() })
     .where(eq(comments.id, id))
     .returning();
-  if (!row) throw new HttpError(404, '评论不存在');
   return row;
 }
 
@@ -1092,12 +1265,14 @@ export async function deleteComment(ctx: AuthContext, input: Record<string, unkn
   requireWrite(ctx);
   const id = unwrapRef(input.comment || input.id)?.id;
   if (!id) throw new HttpError(400, '缺少评论 ID');
+  const [existing] = await db.select().from(comments).where(eq(comments.id, id)).limit(1);
+  if (!existing) throw new HttpError(404, '评论不存在');
+  await assertEntityAccessForComment(ctx, existing.entityType, existing.entityId);
   const [row] = await db
     .update(comments)
     .set({ deletedAt: new Date(), updatedAt: new Date() })
     .where(eq(comments.id, id))
     .returning();
-  if (!row) throw new HttpError(404, '评论不存在');
   return { ok: true, id: row.id };
 }
 
@@ -1105,6 +1280,9 @@ export async function resolveComment(ctx: AuthContext, input: Record<string, unk
   requireWrite(ctx);
   const id = unwrapRef(input.comment || input.id)?.id;
   if (!id) throw new HttpError(400, '缺少评论 ID');
+  const [existing] = await db.select().from(comments).where(eq(comments.id, id)).limit(1);
+  if (!existing) throw new HttpError(404, '评论不存在');
+  await assertEntityAccessForComment(ctx, existing.entityType, existing.entityId);
   const resolved = input.resolved === undefined ? true : Boolean(input.resolved);
   const [row] = await db
     .update(comments)
@@ -1116,16 +1294,28 @@ export async function resolveComment(ctx: AuthContext, input: Record<string, unk
     })
     .where(eq(comments.id, id))
     .returning();
-  if (!row) throw new HttpError(404, '评论不存在');
   return row;
 }
 
 // ============== 5. 迭代周期与分诊值班 ==============
 export async function listCycles(ctx: AuthContext, input: Record<string, unknown>) {
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
   const teamId = input.team || input.teamId ? await resolveTeamId(ctx.workspaceId, input.team || input.teamId) : null;
-  const rows = teamId
-    ? await db.select().from(cycles).where(eq(cycles.teamId, teamId)).orderBy(desc(cycles.number))
-    : await db.select().from(cycles).orderBy(desc(cycles.startsAt));
+  if (teamId) {
+    await assertTeamAccess(ctx, teamId, '无权查看该团队周期');
+    const rows = await db.select().from(cycles).where(eq(cycles.teamId, teamId)).orderBy(desc(cycles.number));
+    return { nodes: rows };
+  }
+  if (accessibleTeamIds !== null) {
+    if (accessibleTeamIds.size === 0) return { nodes: [] };
+    const rows = await db
+      .select()
+      .from(cycles)
+      .where(inArray(cycles.teamId, [...accessibleTeamIds]))
+      .orderBy(desc(cycles.startsAt));
+    return { nodes: rows };
+  }
+  const rows = await db.select().from(cycles).orderBy(desc(cycles.startsAt));
   return { nodes: rows };
 }
 
@@ -1133,6 +1323,7 @@ export async function createCycle(ctx: AuthContext, input: Record<string, unknow
   requireWrite(ctx);
   const teamId = await resolveTeamId(ctx.workspaceId, input.team || input.teamId);
   if (!teamId) throw new HttpError(400, '请指定所属团队');
+  await assertTeamAccess(ctx, teamId, '无权在该团队创建周期');
   const existing = await db.select({ number: cycles.number }).from(cycles).where(eq(cycles.teamId, teamId)).orderBy(desc(cycles.number)).limit(1);
   const number = typeof input.number === 'number' ? input.number : (existing[0]?.number || 0) + 1;
   const startsAt = input.startsAt ? new Date(String(input.startsAt)) : new Date();
@@ -1156,18 +1347,21 @@ export async function updateCycle(ctx: AuthContext, input: Record<string, unknow
   requireWrite(ctx);
   const ref = unwrapRef(input.cycle || input.id);
   if (!ref?.id) throw new HttpError(400, '缺少周期 ID');
+  const [existing] = await db.select().from(cycles).where(eq(cycles.id, ref.id)).limit(1);
+  if (!existing) throw new HttpError(404, '周期不存在');
+  await assertTeamAccess(ctx, existing.teamId, '无权修改该团队周期');
   const patch: Record<string, unknown> = { updatedAt: new Date() };
   if (typeof input.name === 'string') patch.name = input.name;
   if (typeof input.description === 'string' || input.description === null) patch.description = input.description;
   if (Array.isArray(input.links)) patch.links = input.links;
   const [row] = await db.update(cycles).set(patch).where(eq(cycles.id, ref.id)).returning();
-  if (!row) throw new HttpError(404, '周期不存在');
   return row;
 }
 
 export async function checkTriageResponsibility(ctx: AuthContext, input: Record<string, unknown>) {
   const teamId = await resolveTeamId(ctx.workspaceId, input.team || input.teamId);
   if (!teamId) throw new HttpError(400, '请指定团队');
+  await assertTeamAccess(ctx, teamId, '无权查看该团队分诊值班');
   const [schedule] = await db.select().from(triageSchedules).where(eq(triageSchedules.teamId, teamId)).limit(1);
   if (!schedule || !Array.isArray(schedule.memberIds) || schedule.memberIds.length === 0) {
     return { teamId, assigned: null, note: '该团队尚未配置分诊值班表，可在团队设置中维护。' };

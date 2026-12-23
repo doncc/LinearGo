@@ -24,6 +24,7 @@ import {
   revokeApiToken,
 } from '../services/authService.js';
 import { HttpError, eventBus, requireAdmin, requireWrite, type AuthContext } from '../services/context.js';
+import { assertTeamAccess } from '../services/accessHelper.js';
 import * as core from '../services/coreService.js';
 import * as plan from '../services/planningService.js';
 import * as ops from '../services/opsService.js';
@@ -189,6 +190,7 @@ export async function registerApiRoutes(app: FastifyInstance) {
     const ctx = await getAuth(request);
     requireWrite(ctx);
     const { id } = request.params as { id: string };
+    await assertTeamAccess(ctx, id, '无权修改该团队分诊值班');
     const b = (request.body || {}) as Record<string, unknown>;
     const existing = await db.select().from(triageSchedules).where(eq(triageSchedules.teamId, id)).limit(1);
     const memberIds = Array.isArray(b.memberIds) ? b.memberIds.map(String) : [];

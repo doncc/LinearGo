@@ -29,15 +29,21 @@ interface ProjectItem {
   milestones: Array<{ id: string; name: string; targetDate?: string | null }>;
 }
 
-export function ProjectsPage({ onChanged }: { onChanged?: () => void }) {
+export function ProjectsPage({ teams = [], onChanged }: { teams?: TeamItem[]; onChanged?: () => void }) {
   const [items, setItems] = useState<ProjectItem[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
+  const [teamId, setTeamId] = useState(teams[0]?.id || '');
   const [msName, setMsName] = useState('');
   const [updateBody, setUpdateBody] = useState('');
   const [updates, setUpdates] = useState<Array<{ id: string; body: string; health: string; createdAt: string }>>([]);
   const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    if (!teamId && teams[0]?.id) setTeamId(teams[0].id);
+    if (teamId && teams.length > 0 && !teams.some((t) => t.id === teamId)) setTeamId(teams[0].id);
+  }, [teams, teamId]);
 
   async function load() {
     const res = await api<{ nodes: ProjectItem[] }>('/api/projects');
@@ -58,15 +64,32 @@ export function ProjectsPage({ onChanged }: { onChanged?: () => void }) {
   }, [activeId]);
 
   const active = items.find((p) => p.id === activeId);
+  const noTeamAssigned = teams.length === 0;
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
     if (!name.trim()) return;
-    await api('/api/projects', { method: 'POST', body: JSON.stringify({ name: name.trim(), description: desc }) });
-    setName('');
-    setDesc('');
-    await load();
-    onChanged?.();
+    if (noTeamAssigned) {
+      setNotice('当前账号尚未被分配到任何团队，无法新建项目');
+      return;
+    }
+    try {
+      setNotice('');
+      await api('/api/projects', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          description: desc,
+          teams: teamId ? [{ id: teamId }] : undefined,
+        }),
+      });
+      setName('');
+      setDesc('');
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setNotice((err as Error).message);
+    }
   }
 
   return (
@@ -78,9 +101,27 @@ export function ProjectsPage({ onChanged }: { onChanged?: () => void }) {
           {notice && <span className="text-[12px]" style={{ color: 'var(--warning)' }}>{notice}</span>}
         </div>
         <form onSubmit={create} className="flex gap-2">
+          {!noTeamAssigned && (
+            <select
+              value={teamId}
+              onChange={(e) => setTeamId(e.target.value)}
+              className="h-8 px-2 rounded-md text-[12px]"
+              style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text)' }}
+            >
+              {teams.map((t) => (
+                <option key={t.id} value={t.id}>{t.key} · {t.name}</option>
+              ))}
+            </select>
+          )}
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="新项目名称" className="h-8 px-2.5 rounded-md text-[12px]" style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text)' }} />
           <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="一句话目标" className="hidden md:block h-8 px-2.5 rounded-md text-[12px] w-48" style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text)' }} />
-          <button type="submit" className="h-8 px-3 rounded-md text-[12px] font-medium flex items-center gap-1 cursor-pointer" style={{ background: 'var(--accent)', color: 'var(--accent-text)', border: 'none' }}>
+          <button
+            type="submit"
+            disabled={noTeamAssigned}
+            title={noTeamAssigned ? '当前账号尚未被分配到任何团队，无法新建项目' : undefined}
+            className="h-8 px-3 rounded-md text-[12px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            style={{ background: 'var(--accent)', color: 'var(--accent-text)', border: 'none' }}
+          >
             <Plus size={14} />新建
           </button>
         </form>
@@ -90,7 +131,7 @@ export function ProjectsPage({ onChanged }: { onChanged?: () => void }) {
         <div className="space-y-2 lg:col-span-1">
           {items.length === 0 ? (
             <div className="p-8 text-center rounded-xl text-[12px]" style={{ background: 'var(--surface)', border: '1px dashed var(--border-strong)', color: 'var(--text-muted)' }}>
-              暂无项目，可在右上角创建
+              {noTeamAssigned ? '当前账号尚未被分配到任何团队，暂无可见项目' : '暂无项目，可在右上角创建'}
             </div>
           ) : (
             items.map((p) => {

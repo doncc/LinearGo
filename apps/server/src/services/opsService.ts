@@ -25,6 +25,7 @@ import {
   teams,
   labels,
   customViews,
+  documentShares,
   userSkills,
   reviewFindings,
   reviewCriteria,
@@ -66,6 +67,15 @@ import { sanitizeUser } from './authService.js';
 import { hydrateIssues, allocateIssueIdentifier } from './coreService.js';
 import { isFieldSelected } from './activityHelper.js';
 import { resolveIssueId, resolveTeamId } from './resolver.js';
+import {
+  canAccessDocument,
+  canAccessTeam,
+  canAccessUser,
+  getAccessibleProjectIds,
+  getAccessibleTeamIds,
+  getAccessibleUserIds,
+  isWorkspaceAdmin,
+} from './accessHelper.js';
 
 const docsAdapter = new LocalDocsAdapter();
 const feedbackAdapter = new LocalFeedbackAdapter(getDefaultWorkspaceId);
@@ -126,48 +136,63 @@ export async function searchEntities(ctx: AuthContext, input: Record<string, unk
 
   const results: Array<{ type: string; id: string; title: string; subtitle?: string; data: Record<string, unknown> }> = [];
   const want = (t: string) => entityType === 'Combined' || entityType === t;
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
+  const accessibleUserIds = await getAccessibleUserIds(ctx, accessibleTeamIds);
 
   if (want('Issue')) {
-    const rows = await db
-      .select()
-      .from(issues)
-      .where(includeArchived ? eq(issues.workspaceId, ctx.workspaceId) : and(eq(issues.workspaceId, ctx.workspaceId), isNull(issues.trashedAt)))
-      .orderBy(desc(issues.updatedAt))
-      .limit(200);
-    for (const r of rows) {
-      if (matchesQuery(r.identifier, r.title, r.description)) {
-        results.push({ type: 'Issue', id: r.id, title: `${r.identifier} ${r.title}`, data: r as unknown as Record<string, unknown> });
+    if (accessibleTeamIds === null || accessibleTeamIds.size > 0) {
+      const rows = await db
+        .select()
+        .from(issues)
+        .where(includeArchived ? eq(issues.workspaceId, ctx.workspaceId) : and(eq(issues.workspaceId, ctx.workspaceId), isNull(issues.trashedAt)))
+        .orderBy(desc(issues.updatedAt))
+        .limit(200);
+      for (const r of rows) {
+        if (!canAccessTeam(accessibleTeamIds, r.teamId)) continue;
+        if (matchesQuery(r.identifier, r.title, r.description)) {
+          results.push({ type: 'Issue', id: r.id, title: `${r.identifier} ${r.title}`, data: r as unknown as Record<string, unknown> });
+        }
       }
     }
   }
   if (want('Project')) {
-    const rows = await db.select().from(projects).where(and(eq(projects.workspaceId, ctx.workspaceId), isNull(projects.trashedAt)));
-    for (const r of rows) {
-      if (matchesQuery(r.name, r.slug, r.description, r.content)) {
-        results.push({ type: 'Project', id: r.id, title: r.name, data: r as unknown as Record<string, unknown> });
+    if (accessibleProjectIds === null || accessibleProjectIds.size > 0) {
+      const rows = await db.select().from(projects).where(and(eq(projects.workspaceId, ctx.workspaceId), isNull(projects.trashedAt)));
+      for (const r of rows) {
+        if (accessibleProjectIds !== null && !accessibleProjectIds.has(r.id)) continue;
+        if (matchesQuery(r.name, r.slug, r.description, r.content)) {
+          results.push({ type: 'Project', id: r.id, title: r.name, data: r as unknown as Record<string, unknown> });
+        }
       }
     }
   }
   if (want('Document')) {
     const rows = await db.select().from(documents).where(and(eq(documents.workspaceId, ctx.workspaceId), isNull(documents.trashedAt)));
+    const shares = await db.select().from(documentShares).where(eq(documentShares.userId, ctx.userId));
+    const sharedDocIds = new Set(shares.map((s) => s.documentId));
     for (const r of rows) {
-      if (r.personal && r.ownerId !== ctx.userId && ctx.role !== 'admin') continue;
+      if (!canAccessDocument(ctx, r, accessibleTeamIds, accessibleProjectIds, sharedDocIds, r.id)) continue;
       if (matchesQuery(r.title, r.content)) {
         results.push({ type: 'Document', id: r.id, title: r.title, data: r as unknown as Record<string, unknown> });
       }
     }
   }
   if (want('Team')) {
-    const rows = await db.select().from(teams).where(eq(teams.workspaceId, ctx.workspaceId));
-    for (const r of rows) {
-      if (matchesQuery(r.key, r.name, r.description)) {
-        results.push({ type: 'Team', id: r.id, title: `${r.key} · ${r.name}`, data: r as unknown as Record<string, unknown> });
+    if (accessibleTeamIds === null || accessibleTeamIds.size > 0) {
+      const rows = await db.select().from(teams).where(eq(teams.workspaceId, ctx.workspaceId));
+      for (const r of rows) {
+        if (!canAccessTeam(accessibleTeamIds, r.id)) continue;
+        if (matchesQuery(r.key, r.name, r.description)) {
+          results.push({ type: 'Team', id: r.id, title: `${r.key} · ${r.name}`, data: r as unknown as Record<string, unknown> });
+        }
       }
     }
   }
   if (want('User')) {
     const rows = await db.select().from(users).where(eq(users.workspaceId, ctx.workspaceId));
     for (const r of rows) {
+      if (!canAccessUser(accessibleUserIds, r.id)) continue;
       if (matchesQuery(r.name, r.email)) {
         const s = sanitizeUser(r);
         results.push({ type: 'User', id: r.id, title: r.name, subtitle: r.email, data: s as unknown as Record<string, unknown> });
@@ -177,6 +202,7 @@ export async function searchEntities(ctx: AuthContext, input: Record<string, unk
   if (want('IssueLabel') || want('ProjectLabel')) {
     const rows = await db.select().from(labels).where(and(eq(labels.workspaceId, ctx.workspaceId), isNull(labels.deletedAt)));
     for (const r of rows) {
+      if (r.teamId && !canAccessTeam(accessibleTeamIds, r.teamId)) continue;
       const t = r.scope === 'project' ? 'ProjectLabel' : 'IssueLabel';
       if (want(t) && matchesQuery(r.name, r.description)) {
         results.push({ type: t, id: r.id, title: r.name, data: r as unknown as Record<string, unknown> });
@@ -186,6 +212,10 @@ export async function searchEntities(ctx: AuthContext, input: Record<string, unk
   if (want('CustomView')) {
     const rows = await db.select().from(customViews).where(eq(customViews.workspaceId, ctx.workspaceId));
     for (const r of rows) {
+      if (!isWorkspaceAdmin(ctx)) {
+        if (r.parentType === 'team' && !canAccessTeam(accessibleTeamIds, r.parentId)) continue;
+        if (r.parentType === 'user' && r.parentId !== ctx.userId && r.createdById !== ctx.userId) continue;
+      }
       if (matchesQuery(r.name, r.description)) {
         results.push({ type: 'CustomView', id: r.id, title: r.name, data: r as unknown as Record<string, unknown> });
       }
@@ -236,6 +266,13 @@ export async function retrieveEntities(ctx: AuthContext, input: Record<string, u
   const refs = Array.isArray(input.entities) ? (input.entities as Array<Record<string, unknown>>) : [];
   const selectByType = (input.selectByType || {}) as Record<string, Record<string, unknown>>;
   const results = [];
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
+  const sharedDocIds = new Set(
+    (await db.select({ documentId: documentShares.documentId }).from(documentShares).where(eq(documentShares.userId, ctx.userId))).map(
+      (s) => s.documentId
+    )
+  );
 
   for (const r of refs) {
     const type = String(r.type || 'Issue');
@@ -250,7 +287,7 @@ export async function retrieveEntities(ctx: AuthContext, input: Record<string, u
             .from(issues)
             .where(and(eq(issues.id, iid), eq(issues.workspaceId, ctx.workspaceId)))
             .limit(1);
-          if (row) {
+          if (row && canAccessTeam(accessibleTeamIds, row.teamId)) {
             // 未传字段筛选或显式勾选 comments 时加载评论；明确裁剪且不包含 comments 时跳过查询
             const includeComments = !select || isFieldSelected(select, 'comments');
             const [hyd] = await hydrateIssues([row], { includeComments });
@@ -262,7 +299,7 @@ export async function retrieveEntities(ctx: AuthContext, input: Record<string, u
         const pid = unwrapRef(idOrRef)?.id;
         if (pid) {
           const [row] = await db.select().from(projects).where(eq(projects.id, pid)).limit(1);
-          if (row) {
+          if (row && row.workspaceId === ctx.workspaceId && (accessibleProjectIds === null || accessibleProjectIds.has(row.id))) {
             results.push({ type, data: select ? applySelection(row as unknown as Record<string, unknown>, select) : row });
             continue;
           }
@@ -271,14 +308,18 @@ export async function retrieveEntities(ctx: AuthContext, input: Record<string, u
         const did = unwrapRef(idOrRef)?.id;
         if (did) {
           const [row] = await db.select().from(documents).where(eq(documents.id, did)).limit(1);
-          if (row) {
+          if (
+            row &&
+            row.workspaceId === ctx.workspaceId &&
+            canAccessDocument(ctx, row, accessibleTeamIds, accessibleProjectIds, sharedDocIds, row.id)
+          ) {
             results.push({ type, data: select ? applySelection(row as unknown as Record<string, unknown>, select) : row });
             continue;
           }
         }
       } else if (type === 'Team') {
         const tid = await resolveTeamId(ctx.workspaceId, idOrRef);
-        if (tid) {
+        if (tid && canAccessTeam(accessibleTeamIds, tid)) {
           const [row] = await db.select().from(teams).where(eq(teams.id, tid)).limit(1);
           if (row) {
             results.push({ type, data: row });
@@ -740,8 +781,11 @@ export async function deleteUserSkill(ctx: AuthContext, input: Record<string, un
 }
 
 export async function listEligibleTeamsForSkillSharing(ctx: AuthContext) {
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  if (accessibleTeamIds !== null && accessibleTeamIds.size === 0) return { nodes: [] };
   const rows = await db.select().from(teams).where(and(eq(teams.workspaceId, ctx.workspaceId), isNull(teams.archivedAt)));
-  return { nodes: rows.map((t) => ({ id: t.id, key: t.key, name: t.name })) };
+  const visible = accessibleTeamIds === null ? rows : rows.filter((t) => accessibleTeamIds.has(t.id));
+  return { nodes: visible.map((t) => ({ id: t.id, key: t.key, name: t.name })) };
 }
 
 // ============== 8. 历史数据迁移引擎（无损幂等 + 成员/状态/关联/序号续接） ==============

@@ -28,6 +28,18 @@ import {
   parseActivityInclude,
   type TimelineEntry,
 } from '../apps/server/src/services/activityHelper.js';
+import {
+  filterAndPaginateTeams,
+  filterSortAndPaginateUsers,
+  normalizeDirectoryPagination,
+  normalizeSearchText,
+} from '../apps/server/src/services/directoryHelper.js';
+import {
+  canAccessDocument,
+  canAccessProject,
+  canAccessTeam,
+  canAccessUser,
+} from '../apps/server/src/services/accessHelper.js';
 
 const LINEAR_SCHEMA_DIR = process.env.LINEAR_MCP_SCHEMA_DIR || '';
 
@@ -77,6 +89,11 @@ describe('2. 领域工具：引用解包、筛选 AST、字段投影与状态机
     expect(unwrapRef({ id: 'ENG-101' })?.identifier).toBe('ENG-101');
     expect(unwrapRef({ id: 'demo-proj-1' })?.slug).toBe('demo-proj-1');
     expect(unwrapRef({ url: 'https://linear.app/team/issue/DEV-42/test' })?.identifier).toBe('DEV-42');
+    expect(unwrapRef('bob@example.com')?.email).toBe('bob@example.com');
+    expect(unwrapRef('  Alice.Wang+1@Example.COM  ')?.email).toBe('Alice.Wang+1@Example.COM');
+    expect(unwrapRef('ENG-123')?.email).toBeUndefined();
+    expect(unwrapRef('https://example.com/@alice/profile')?.email).toBeUndefined();
+    expect(unwrapRef('not an email@example.com')?.email).toBeUndefined();
     expect(unwrapValue({ none: true })).toBeNull();
     expect(unwrapValue({ number: 2 })).toBe(2);
   });
@@ -237,5 +254,127 @@ describe('3. 活动时间线辅助模块（activityHelper）', () => {
     ) as Record<string, unknown>;
     expect(batch.count).toBe(2);
     expect(Array.isArray(batch.results)).toBe(true);
+  });
+});
+
+describe('4. 成员与团队目录辅助模块（directoryHelper）', () => {
+  it('normalizeSearchText 支持大小写与重音不敏感规范化', () => {
+    expect(normalizeSearchText('  Élodie  ')).toBe('elodie');
+    expect(normalizeSearchText('EXAMPLE.COM')).toBe('example.com');
+  });
+
+  it('normalizeDirectoryPagination 正确处理默认分页、夹紧与无分页调用', () => {
+    expect(normalizeDirectoryPagination({}, 50, 250)).toBeNull();
+    expect(normalizeDirectoryPagination({ paginate: true }, 50, 250)).toEqual({ skip: 0, limit: 50 });
+    expect(normalizeDirectoryPagination({ limit: 999, skip: -5 }, 50, 250)).toEqual({ skip: 0, limit: 250 });
+    expect(normalizeDirectoryPagination({ limit: 0, skip: 2 }, 25, 50)).toEqual({ skip: 2, limit: 1 });
+    expect(normalizeDirectoryPagination({ limit: 100 }, 25, 50)).toEqual({ skip: 0, limit: 50 });
+  });
+
+  it('filterSortAndPaginateUsers 支持关键词、团队成员过滤、排序与字段投影', () => {
+    const sampleUsers = [
+      {
+        id: 'u1',
+        name: 'Élodie',
+        displayName: 'Élodie',
+        email: 'elodie@example.com',
+        createdAt: '2026-12-20T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      },
+      {
+        id: 'u2',
+        name: 'bob',
+        displayName: 'bob',
+        email: 'bob@example.com',
+        createdAt: '2026-12-23T00:00:00.000Z',
+        updatedAt: '2026-12-23T00:00:00.000Z',
+      },
+      {
+        id: 'u3',
+        name: 'alpha',
+        displayName: 'alpha',
+        email: 'alpha@example.com',
+        createdAt: '2026-12-21T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      },
+    ];
+
+    expect(filterSortAndPaginateUsers(sampleUsers, { query: 'elodie' }).map((u) => u.id)).toEqual(['u1']);
+    expect(filterSortAndPaginateUsers(sampleUsers, { query: 'BOB' }).map((u) => u.id)).toEqual(['u2']);
+    expect(
+      filterSortAndPaginateUsers(sampleUsers, { memberUserIds: new Set(['u1', 'u3']), orderBy: 'updatedAt' }).map((u) => u.id)
+    ).toEqual(['u3', 'u1']);
+    expect(
+      filterSortAndPaginateUsers(sampleUsers, { memberUserIds: new Set(), orderBy: 'updatedAt' })
+    ).toEqual([]);
+    expect(
+      filterSortAndPaginateUsers(sampleUsers, { orderBy: 'createdAt', limit: 2, skip: 1 }).map((u) => u.id)
+    ).toEqual(['u3', 'u1']);
+    expect(
+      filterSortAndPaginateUsers(sampleUsers, { query: 'bob', select: { email: true } })
+    ).toEqual([{ id: 'u2', email: 'bob@example.com' }]);
+    // 未指定 orderBy 与分页时保持 Web 端原有创建时间升序全量返回
+    expect(filterSortAndPaginateUsers(sampleUsers).map((u) => u.id)).toEqual(['u1', 'u3', 'u2']);
+  });
+
+  it('filterAndPaginateTeams 支持关键词、负责人过滤、分页与字段投影', () => {
+    const sampleTeams = [
+      { id: 't1', name: 'Operations', key: 'OPS' },
+      { id: 't2', name: 'Engineering', key: 'ENG' },
+      { id: 't3', name: 'Quality', key: 'QA' },
+    ];
+
+    expect(filterAndPaginateTeams(sampleTeams, { query: 'oper' }).map((t) => t.id)).toEqual(['t1']);
+    expect(filterAndPaginateTeams(sampleTeams, { query: 'eng' }).map((t) => t.id)).toEqual(['t2']);
+    expect(
+      filterAndPaginateTeams(sampleTeams, { ownerTeamIds: new Set(['t1', 't3']) }).map((t) => t.id)
+    ).toEqual(['t1', 't3']);
+    expect(filterAndPaginateTeams(sampleTeams, { ownerTeamIds: new Set() })).toEqual([]);
+    expect(filterAndPaginateTeams(sampleTeams, { limit: 1, skip: 1 }).map((t) => t.id)).toEqual(['t2']);
+    expect(filterAndPaginateTeams(sampleTeams, { query: 'OPS', select: { key: true } })).toEqual([
+      { id: 't1', key: 'OPS' },
+    ]);
+  });
+});
+
+describe('5. 严格团队隔离访问控制（accessHelper 纯判定）', () => {
+  it('canAccessTeam 与 canAccessUser 正确处理管理员、同团队成员与空团队', () => {
+    expect(canAccessTeam(null, 't-any')).toBe(true);
+    expect(canAccessTeam(new Set(['t1']), 't1')).toBe(true);
+    expect(canAccessTeam(new Set(['t1']), 't2')).toBe(false);
+    expect(canAccessTeam(new Set(), 't1')).toBe(false);
+    expect(canAccessTeam(new Set(['t1']), null)).toBe(false);
+
+    expect(canAccessUser(null, 'u-any')).toBe(true);
+    expect(canAccessUser(new Set(['u1', 'u2']), 'u2')).toBe(true);
+    expect(canAccessUser(new Set(['u1']), 'u2')).toBe(false);
+    expect(canAccessUser(new Set(['u1']), null)).toBe(false);
+  });
+
+  it('canAccessProject 严格按关联团队与主负责团队判定，孤儿项目非管理员不可见', () => {
+    expect(canAccessProject(null, [], null)).toBe(true);
+    expect(canAccessProject(new Set(['t1']), ['t1', 't2'], null)).toBe(true);
+    expect(canAccessProject(new Set(['t1']), ['t2'], 't1')).toBe(true);
+    expect(canAccessProject(new Set(['t1']), ['t2'], 't3')).toBe(false);
+    expect(canAccessProject(new Set(['t1']), [], null)).toBe(false);
+    expect(canAccessProject(new Set(), ['t1'], 't1')).toBe(false);
+  });
+
+  it('canAccessDocument 叠加个人私有/共享规则与团队/项目归属校验', () => {
+    const admin = { userId: 'u-admin', role: 'admin' as const };
+    const member = { userId: 'u-m', role: 'member' as const };
+    const noTeam = new Set<string>();
+    const noProj = new Set<string>();
+    const shared = new Set(['d-shared']);
+
+    expect(canAccessDocument(admin, { parentType: 'project', parentId: 'p-secret', personal: true }, null, null, new Set(), 'd1')).toBe(true);
+    expect(canAccessDocument(member, { ownerId: 'u-m', personal: true, parentType: 'project', parentId: 'p-other' }, noTeam, noProj, shared, 'd2')).toBe(true);
+    expect(canAccessDocument(member, { ownerId: 'u-other', personal: true, parentType: 'project', parentId: 'p-other' }, noTeam, noProj, shared, 'd-shared')).toBe(true);
+    expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'project', parentId: 'p-other' }, noTeam, noProj, shared, 'd3')).toBe(false);
+    expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'project', parentId: 'p-ok' }, new Set(['t1']), new Set(['p-ok']), shared, 'd4')).toBe(true);
+    expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'team', parentId: 't-other' }, new Set(['t1']), new Set(['p-ok']), shared, 'd5')).toBe(false);
+    expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'team', parentId: 't1' }, new Set(['t1']), new Set(['p-ok']), shared, 'd6')).toBe(true);
+    expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'workspace' }, noTeam, noProj, shared, 'd7')).toBe(true);
+    expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'personal' }, noTeam, noProj, shared, 'd8')).toBe(false);
   });
 });

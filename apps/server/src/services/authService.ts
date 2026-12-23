@@ -175,6 +175,7 @@ export function sanitizeUser(u: typeof users.$inferSelect) {
     active: u.active,
     isBot: u.isBot,
     createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
   };
 }
 

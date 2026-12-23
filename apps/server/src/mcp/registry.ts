@@ -14,9 +14,9 @@ export type ToolHandler = (ctx: AuthContext, args: Record<string, unknown>) => P
 export const TOOL_HANDLERS: Record<string, ToolHandler> = {
   // ===== M2: 用户与团队成员（10） =====
   GetCurrentUser: (ctx) => core.getCurrentUser(ctx),
-  ListUsers: (ctx) => core.listUsers(ctx),
+  ListUsers: (ctx, a) => core.listUsers(ctx, { ...a, orderBy: a.orderBy ?? 'updatedAt', paginate: true }),
   CreateTeam: (ctx, a) => core.createTeam(ctx, a),
-  ListTeams: (ctx) => core.listTeams(ctx),
+  ListTeams: (ctx, a) => core.listTeams(ctx, { ...a, paginate: true }),
   UpdateTeam: (ctx, a) => core.updateTeam(ctx, a),
   ListTeamMembers: (ctx, a) => core.listTeamMembers(ctx, a),
   AddTeamMember: (ctx, a) => core.addTeamMember(ctx, a),

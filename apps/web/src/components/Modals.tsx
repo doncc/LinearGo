@@ -48,9 +48,14 @@ export function CreateIssueModal({
   if (!open) return null;
 
   const activeTeam = teams.find((t) => t.id === teamId) || teams[0];
+  const noTeamAssigned = teams.length === 0;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    if (noTeamAssigned) {
+      setError('当前账号尚未被分配到任何团队，无法新建工单');
+      return;
+    }
     if (!title.trim()) {
       setError('请填写工单标题');
       return;
@@ -248,6 +253,15 @@ export function CreateIssueModal({
             </div>
           )}
 
+          {noTeamAssigned && (
+            <div
+              className="text-[12px] px-3 py-2 rounded-md"
+              style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text-secondary)' }}
+            >
+              当前账号尚未被分配到任何团队，无法新建工单，请联系管理员分配团队。
+            </div>
+          )}
+
           {error && <div className="text-[12px]" style={{ color: 'var(--danger)' }}>{error}</div>}
 
           <div className="flex justify-end gap-2 pt-2" style={{ borderTop: '1px solid var(--border)' }}>
@@ -261,8 +275,8 @@ export function CreateIssueModal({
             </button>
             <button
               type="submit"
-              disabled={submitting}
-              className="h-8 px-4 rounded-lg text-[13px] font-medium cursor-pointer"
+              disabled={submitting || noTeamAssigned}
+              className="h-8 px-4 rounded-lg text-[13px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               style={{ background: 'var(--accent)', color: 'var(--accent-text)', border: 'none' }}
             >
               {submitting ? '创建中' : '创建工单'}

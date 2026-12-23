@@ -89,6 +89,8 @@ export interface UnwrappedRef {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// 与官方 MCP 契约一致的邮箱格式，用于将裸邮箱字符串识别为 email 引用且避免误判 URL
+const EMAIL_RE = /^(?:[A-Za-z0-9_'+\-]+\.)*[A-Za-z0-9_'+\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\-]*\.)+[A-Za-z]{2,}$/;
 
 /**
  * 将 Linear MCP 中多形态包装对象（{ id } / { key } / { name } / { email } / { type } / 裸字符串）
@@ -100,7 +102,12 @@ export function unwrapRef(input: unknown): UnwrappedRef | null {
   if (typeof input === 'string') {
     const trimmed = input.trim();
     if (!trimmed) return null;
-    return UUID_RE.test(trimmed) ? { id: trimmed, raw: input } : { identifier: trimmed, name: trimmed, key: trimmed, raw: input };
+    if (UUID_RE.test(trimmed)) return { id: trimmed, raw: input };
+    const ref: UnwrappedRef = { identifier: trimmed, name: trimmed, key: trimmed, raw: input };
+    if (EMAIL_RE.test(trimmed)) {
+      ref.email = trimmed;
+    }
+    return ref;
   }
   if (typeof input !== 'object' || Array.isArray(input)) {
     return { raw: input };

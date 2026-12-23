@@ -379,7 +379,7 @@ export function App() {
             onOpenCreate={() => setCreateOpen(true)}
           />
         )}
-        {route === '/projects' && <ProjectsPage onChanged={loadMeta} />}
+        {route === '/projects' && <ProjectsPage teams={teams} onChanged={loadMeta} />}
         {route === '/cycles' && <CyclesPage teams={teams} />}
         {route === '/documents' && <DocumentsPage />}
         {route === '/catalog' && <CatalogPage onChanged={loadMeta} />}
