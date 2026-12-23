@@ -39,6 +39,7 @@ import {
 } from './activityHelper.js';
 import { resolveDocumentId, resolveLabelIds, resolveProjectId, resolveTeamId, resolveUserId } from './resolver.js';
 import {
+  assertDocumentAccess,
   assertProjectAccess,
   assertTeamAccess,
   canAccessDocument,
@@ -886,19 +887,7 @@ export async function listDocuments(ctx: AuthContext, input: Record<string, unkn
   return { nodes: visible };
 }
 
-async function assertDocumentAccessById(ctx: AuthContext, docId: string) {
-  const [doc] = await db.select().from(documents).where(eq(documents.id, docId)).limit(1);
-  if (!doc || doc.workspaceId !== ctx.workspaceId) throw new HttpError(404, '文档不存在');
-  if (isWorkspaceAdmin(ctx)) return doc;
-  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
-  const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
-  const shares = await db.select().from(documentShares).where(eq(documentShares.userId, ctx.userId));
-  const sharedDocIds = new Set(shares.map((s) => s.documentId));
-  if (!canAccessDocument(ctx, doc, accessibleTeamIds, accessibleProjectIds, sharedDocIds, doc.id)) {
-    throw new HttpError(403, '无权访问该文档');
-  }
-  return doc;
-}
+// 文档存在性与团队/项目/私有共享访问权限统一由 accessHelper.assertDocumentAccess 负责
 
 export async function createDocument(ctx: AuthContext, input: Record<string, unknown>) {
   requireWrite(ctx);
@@ -941,7 +930,7 @@ export async function updateDocument(ctx: AuthContext, input: Record<string, unk
   requireWrite(ctx);
   const id = await resolveDocumentId(input.document || input.id || input.documentId);
   if (!id) throw new HttpError(400, '缺少文档 ID');
-  await assertDocumentAccessById(ctx, id);
+  await assertDocumentAccess(ctx, id);
   const patch: Record<string, unknown> = { updatedAt: new Date() };
   if (typeof input.title === 'string') patch.title = input.title.trim();
   if (typeof input.content === 'string') patch.content = input.content;
@@ -956,7 +945,7 @@ export async function deleteDocument(ctx: AuthContext, input: Record<string, unk
   requireWrite(ctx);
   const id = await resolveDocumentId(input.document || input.id || input.documentId);
   if (!id) throw new HttpError(400, '缺少文档 ID');
-  await assertDocumentAccessById(ctx, id);
+  await assertDocumentAccess(ctx, id);
   await db.update(documents).set({ trashedAt: new Date(), updatedAt: new Date() }).where(eq(documents.id, id));
   return { ok: true, id };
 }
@@ -965,7 +954,7 @@ export async function restoreDocument(ctx: AuthContext, input: Record<string, un
   requireWrite(ctx);
   const id = await resolveDocumentId(input.document || input.id || input.documentId);
   if (!id) throw new HttpError(400, '缺少文档 ID');
-  await assertDocumentAccessById(ctx, id);
+  await assertDocumentAccess(ctx, id);
   await db.update(documents).set({ trashedAt: null, updatedAt: new Date() }).where(eq(documents.id, id));
   return { ok: true, id };
 }
@@ -974,7 +963,7 @@ export async function pinDocument(ctx: AuthContext, input: Record<string, unknow
   requireWrite(ctx);
   const id = await resolveDocumentId(input.document || input.id || input.documentId);
   if (!id) throw new HttpError(400, '缺少文档 ID');
-  await assertDocumentAccessById(ctx, id);
+  await assertDocumentAccess(ctx, id);
   const pinned = input.pinned === undefined ? true : Boolean(input.pinned);
   const [row] = await db.update(documents).set({ pinned, updatedAt: new Date() }).where(eq(documents.id, id)).returning();
   return row;
@@ -984,7 +973,7 @@ export async function shareDocument(ctx: AuthContext, input: Record<string, unkn
   requireWrite(ctx);
   const id = await resolveDocumentId(input.document || input.id || input.documentId);
   if (!id) throw new HttpError(400, '缺少文档 ID');
-  await assertDocumentAccessById(ctx, id);
+  await assertDocumentAccess(ctx, id);
   if (input.removeAllUsers) {
     await db.delete(documentShares).where(eq(documentShares.documentId, id));
     return { ok: true, documentId: id, cleared: true };

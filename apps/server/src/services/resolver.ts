@@ -209,7 +209,14 @@ export async function resolveLabelIds(
       const [row] = await db
         .select({ id: labels.id })
         .from(labels)
-        .where(and(eq(labels.id, ref.id), isNull(labels.deletedAt)))
+        .where(
+          and(
+            eq(labels.id, ref.id),
+            eq(labels.workspaceId, workspaceId),
+            eq(labels.scope, scope),
+            isNull(labels.deletedAt)
+          )
+        )
         .limit(1);
       if (row) {
         ids.push(row.id);

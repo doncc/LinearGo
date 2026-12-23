@@ -40,6 +40,12 @@ import {
   canAccessTeam,
   canAccessUser,
 } from '../apps/server/src/services/accessHelper.js';
+import {
+  computeLabelDiff,
+  computeReplaceLabelDiff,
+  parseCommentTarget,
+  parseLabelMutations,
+} from '../apps/server/src/services/issueCommentHelper.js';
 
 const LINEAR_SCHEMA_DIR = process.env.LINEAR_MCP_SCHEMA_DIR || '';
 
@@ -376,5 +382,152 @@ describe('5. 严格团队隔离访问控制（accessHelper 纯判定）', () => 
     expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'team', parentId: 't1' }, new Set(['t1']), new Set(['p-ok']), shared, 'd6')).toBe(true);
     expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'workspace' }, noTeam, noProj, shared, 'd7')).toBe(true);
     expect(canAccessDocument(member, { ownerId: 'u-other', personal: false, parentType: 'personal' }, noTeam, noProj, shared, 'd8')).toBe(false);
+  });
+});
+
+describe('6. 评论挂载目标与标签变更辅助模块（issueCommentHelper）', () => {
+  const UUID_1 = '11111111-1111-4111-8111-111111111111';
+  const UUID_2 = '22222222-2222-4222-8222-222222222222';
+  const UUID_3 = '33333333-3333-4333-8333-333333333333';
+
+  it('parseCommentTarget 支持契约 target 全部分支、大小写归一化与 anchor 标记', () => {
+    expect(parseCommentTarget({ body: 'hi', target: { type: 'Issue', id: UUID_1 } })).toEqual({
+      kind: 'entity',
+      entityType: 'Issue',
+      ref: UUID_1,
+      parentId: null,
+      hasAnchor: false,
+    });
+    expect(parseCommentTarget({ body: 'hi', target: { type: 'issue', id: 'ENG-42' } })).toEqual({
+      kind: 'entity',
+      entityType: 'Issue',
+      ref: 'ENG-42',
+      parentId: null,
+      hasAnchor: false,
+    });
+    expect(parseCommentTarget({ body: 'hi', target: { type: 'Project', id: UUID_1 } })).toEqual({
+      kind: 'entity',
+      entityType: 'Project',
+      ref: UUID_1,
+      parentId: null,
+      hasAnchor: false,
+    });
+    expect(parseCommentTarget({ body: 'hi', target: { type: 'ProjectUpdate', id: UUID_2 } })).toEqual({
+      kind: 'entity',
+      entityType: 'ProjectUpdate',
+      ref: UUID_2,
+      parentId: null,
+      hasAnchor: false,
+    });
+    expect(parseCommentTarget({ body: 'hi', target: { type: 'Document', id: UUID_2, anchor: { text: '摘要' } } })).toEqual({
+      kind: 'entity',
+      entityType: 'Document',
+      ref: UUID_2,
+      parentId: null,
+      hasAnchor: true,
+    });
+    expect(parseCommentTarget({ body: 'hi', target: { type: 'ProjectMilestone', id: UUID_3, anchor: { text: 'M1' } } })).toEqual({
+      kind: 'entity',
+      entityType: 'ProjectMilestone',
+      ref: UUID_3,
+      parentId: null,
+      hasAnchor: true,
+    });
+    expect(parseCommentTarget({ body: 'reply', target: { type: 'Comment', id: UUID_3 } })).toEqual({
+      kind: 'reply',
+      commentId: UUID_3,
+      hasAnchor: false,
+    });
+  });
+
+  it('parseCommentTarget 拒绝延后实体、非法类型与缺失/无效 ID，并兼容旧平铺参数', () => {
+    for (const type of ['Initiative', 'InitiativeUpdate', 'Post', 'PullRequest', 'PullRequestComment']) {
+      expect(() => parseCommentTarget({ body: 'x', target: { type, id: UUID_1 } })).toThrow('暂不支持');
+    }
+    expect(() => parseCommentTarget({ body: 'x', target: { type: 'Unknown', id: UUID_1 } })).toThrow('不支持的评论挂载目标类型');
+    expect(() => parseCommentTarget({ body: 'x', target: { type: 'Issue', id: '' } })).toThrow('请指定评论挂载目标的 id');
+    expect(() => parseCommentTarget({ body: 'x', target: { type: 'Comment', id: 'not-uuid' } })).toThrow('有效的 UUID');
+    expect(() => parseCommentTarget({ body: 'x', target: 'bad' })).toThrow('必须是对象');
+    expect(() => parseCommentTarget({ body: 'x', parentId: 'bad-id' })).toThrow('parentId 必须是有效的 UUID');
+
+    expect(parseCommentTarget({ body: 'legacy', issueId: UUID_1 })).toEqual({
+      kind: 'entity',
+      entityType: 'Issue',
+      ref: UUID_1,
+      parentId: null,
+      hasAnchor: false,
+    });
+    expect(parseCommentTarget({ body: 'legacy', projectId: UUID_2 })).toEqual({
+      kind: 'entity',
+      entityType: 'Project',
+      ref: UUID_2,
+      parentId: null,
+      hasAnchor: false,
+    });
+    expect(parseCommentTarget({ body: 'legacy', entity: { type: 'comment', id: UUID_3 } })).toEqual({
+      kind: 'reply',
+      commentId: UUID_3,
+      hasAnchor: false,
+    });
+    expect(parseCommentTarget({ body: 'legacy', parentId: UUID_3 })).toEqual({
+      kind: 'parent_lookup',
+      parentId: UUID_3,
+    });
+    expect(parseCommentTarget({ body: 'none' })).toBeNull();
+  });
+
+  it('parseLabelMutations 严格区分 delta、replace 与非法输入', () => {
+    expect(parseLabelMutations([{ type: 'add', ids: [UUID_1] }])).toEqual({
+      mode: 'delta',
+      ops: [{ op: 'add', refs: [UUID_1] }],
+    });
+    expect(parseLabelMutations([{ type: 'add', labels: [{ id: UUID_1 }, { name: 'Bug' }] }, { type: 'remove', ids: [UUID_2] }])).toEqual({
+      mode: 'delta',
+      ops: [
+        { op: 'add', refs: [{ id: UUID_1 }, { name: 'Bug' }] },
+        { op: 'remove', refs: [UUID_2] },
+      ],
+    });
+    expect(parseLabelMutations([{ id: UUID_1 }, { name: 'Bug' }])).toEqual({
+      mode: 'replace',
+      refs: [{ id: UUID_1 }, { name: 'Bug' }],
+    });
+    expect(parseLabelMutations([])).toEqual({ mode: 'replace', refs: [] });
+
+    expect(() => parseLabelMutations([{ type: 'add', ids: [UUID_1] }, { id: UUID_2 }])).toThrow('不支持混合');
+    expect(() => parseLabelMutations([{ type: 'set', ids: [UUID_1] }])).toThrow('不支持的 labels 操作类型');
+    expect(() => parseLabelMutations([{ type: 'add', ids: [] }])).toThrow('非空数组');
+    expect(() => parseLabelMutations([{ type: 'remove' }])).toThrow('必须提供非空');
+    expect(() => parseLabelMutations(null)).toThrow('必须是数组');
+    expect(() => parseLabelMutations('Bug')).toThrow('必须是数组');
+  });
+
+  it('computeLabelDiff 与 computeReplaceLabelDiff 顺序计算净增删并保留未变更存量', () => {
+    // 已有 UUID_1：添加 UUID_2 后保留 UUID_1，净新增仅 UUID_2
+    expect(computeLabelDiff([UUID_1], [{ op: 'add', resolvedIds: [UUID_2] }])).toEqual({
+      beforeIds: [UUID_1],
+      afterIds: [UUID_1, UUID_2],
+      addedIds: [UUID_2],
+      removedIds: [],
+    });
+    // 已有 UUID_1, UUID_2：先删 UUID_1 再加回 UUID_1，同时删 UUID_2 并加 UUID_3
+    expect(
+      computeLabelDiff([UUID_1, UUID_2], [
+        { op: 'remove', resolvedIds: [UUID_1, UUID_2] },
+        { op: 'add', resolvedIds: [UUID_1, UUID_3] },
+      ])
+    ).toEqual({
+      beforeIds: [UUID_1, UUID_2],
+      afterIds: [UUID_1, UUID_3],
+      addedIds: [UUID_3],
+      removedIds: [UUID_2],
+    });
+    // 全量替换：保留 UUID_1，新增 UUID_3，移除 UUID_2
+    expect(computeReplaceLabelDiff([UUID_1, UUID_2], [UUID_1, UUID_3])).toEqual({
+      beforeIds: [UUID_1, UUID_2],
+      afterIds: [UUID_1, UUID_3],
+      addedIds: [UUID_3],
+      removedIds: [UUID_2],
+    });
   });
 });

@@ -59,6 +59,12 @@ import {
   resolveTeamId,
   resolveUserId,
 } from './resolver.js';
+import {
+  computeLabelDiff,
+  computeReplaceLabelDiff,
+  parseCommentTarget,
+  parseLabelMutations,
+} from './issueCommentHelper.js';
 
 // ============== 1. 用户与当前身份 ==============
 export async function getCurrentUser(ctx: AuthContext) {
@@ -888,17 +894,54 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
 
     const [row] = await tx.update(issues).set(patch).where(eq(issues.id, issueId)).returning();
 
+    const activityChanges = Object.keys(patch).reduce<Record<string, unknown>>((acc, k) => {
+      if (k !== 'updatedAt') acc[k] = patch[k];
+      return acc;
+    }, {});
+
     if (input.labels !== undefined) {
-      await tx.delete(entityLabels).where(and(eq(entityLabels.entityType, 'issue'), eq(entityLabels.entityId, issueId)));
-      if (Array.isArray(input.labels) && input.labels.length > 0) {
-        const labelIds = await resolveLabelIds(ctx.workspaceId, 'issue', targetTeamId, input.labels);
-        if (labelIds.length > 0) {
-          await tx
-            .insert(entityLabels)
-            .values(labelIds.map((lid) => ({ labelId: lid, entityType: 'issue', entityId: issueId })))
-            .onConflictDoNothing();
+      const mutation = parseLabelMutations(input.labels);
+      const existingRows = await tx
+        .select({ labelId: entityLabels.labelId })
+        .from(entityLabels)
+        .where(and(eq(entityLabels.entityType, 'issue'), eq(entityLabels.entityId, issueId)));
+      const currentLabelIds = existingRows.map((r) => r.labelId);
+
+      let diff;
+      if (mutation.mode === 'delta') {
+        const resolvedSteps: Array<{ op: 'add' | 'remove'; resolvedIds: string[] }> = [];
+        for (const step of mutation.ops) {
+          const resolvedIds = await resolveLabelIds(ctx.workspaceId, 'issue', targetTeamId, step.refs);
+          resolvedSteps.push({ op: step.op, resolvedIds });
         }
+        diff = computeLabelDiff(currentLabelIds, resolvedSteps);
+      } else {
+        const targetIds =
+          mutation.refs.length > 0
+            ? await resolveLabelIds(ctx.workspaceId, 'issue', targetTeamId, mutation.refs)
+            : [];
+        diff = computeReplaceLabelDiff(currentLabelIds, targetIds);
       }
+
+      if (diff.removedIds.length > 0) {
+        await tx
+          .delete(entityLabels)
+          .where(
+            and(
+              eq(entityLabels.entityType, 'issue'),
+              eq(entityLabels.entityId, issueId),
+              inArray(entityLabels.labelId, diff.removedIds)
+            )
+          );
+      }
+      if (diff.addedIds.length > 0) {
+        await tx
+          .insert(entityLabels)
+          .values(diff.addedIds.map((lid) => ({ labelId: lid, entityType: 'issue', entityId: issueId })))
+          .onConflictDoNothing();
+      }
+      if (diff.addedIds.length > 0) activityChanges.labelsAdded = diff.addedIds;
+      if (diff.removedIds.length > 0) activityChanges.labelsRemoved = diff.removedIds;
     }
 
     await recordActivity(tx, {
@@ -907,10 +950,7 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
       actorId: ctx.userId,
       action: 'updated',
       channel: ctx.channel,
-      changes: Object.keys(patch).reduce<Record<string, unknown>>((acc, k) => {
-        if (k !== 'updatedAt') acc[k] = patch[k];
-        return acc;
-      }, {}),
+      changes: activityChanges,
     });
 
     if (patch.assigneeId && patch.assigneeId !== current.assigneeId) {
@@ -1200,25 +1240,43 @@ export async function postComment(ctx: AuthContext, input: Record<string, unknow
   const body = String(input.body || '').trim();
   if (!body) throw new HttpError(400, '评论内容不能为空');
 
+  const parsed = parseCommentTarget(input);
   let entityType = 'Issue';
   let entityId: string | null = null;
-  if (input.issue || input.issueId) {
-    entityType = 'Issue';
-    entityId = await resolveIssueId(input.issue || input.issueId);
-  } else if (input.project || input.projectId) {
-    entityType = 'Project';
-    entityId = await resolveProjectId(ctx.workspaceId, input.project || input.projectId);
-  } else if (input.entity && typeof input.entity === 'object') {
-    const ref = unwrapRef(input.entity);
-    entityType = ref?.type || 'Issue';
-    entityId = ref?.id || (entityType === 'Issue' ? await resolveIssueId(input.entity) : null);
-  } else if (input.parentId) {
-    const [parent] = await db.select().from(comments).where(eq(comments.id, String(input.parentId))).limit(1);
-    if (parent) {
-      entityType = parent.entityType;
-      entityId = parent.entityId;
+  let parentId: string | null = null;
+
+  if (parsed?.kind === 'entity') {
+    entityType = parsed.entityType;
+    parentId = parsed.parentId;
+    if (entityType === 'Issue') {
+      entityId = await resolveIssueId(parsed.ref);
+    } else if (entityType === 'Project') {
+      entityId = await resolveProjectId(ctx.workspaceId, parsed.ref);
+    } else {
+      entityId = typeof parsed.ref === 'string' ? parsed.ref : unwrapRef(parsed.ref)?.id || null;
     }
+  } else if (parsed?.kind === 'reply') {
+    const [parent] = await db
+      .select()
+      .from(comments)
+      .where(and(eq(comments.id, parsed.commentId), isNull(comments.deletedAt)))
+      .limit(1);
+    if (!parent) throw new HttpError(404, '要回复的评论不存在');
+    entityType = parent.entityType;
+    entityId = parent.entityId;
+    parentId = parent.id;
+  } else if (parsed?.kind === 'parent_lookup') {
+    const [parent] = await db
+      .select()
+      .from(comments)
+      .where(and(eq(comments.id, parsed.parentId), isNull(comments.deletedAt)))
+      .limit(1);
+    if (!parent) throw new HttpError(404, '父评论不存在');
+    entityType = parent.entityType;
+    entityId = parent.entityId;
+    parentId = parent.id;
   }
+
   if (!entityId) throw new HttpError(400, '请指定评论挂载的对象');
   await assertEntityAccessForComment(ctx, entityType, entityId);
 
@@ -1228,7 +1286,7 @@ export async function postComment(ctx: AuthContext, input: Record<string, unknow
       .values({
         entityType,
         entityId: entityId!,
-        parentId: typeof input.parentId === 'string' ? input.parentId : null,
+        parentId,
         authorId: ctx.userId,
         body,
       })

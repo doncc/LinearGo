@@ -17,7 +17,7 @@ function createMcpServerForRequest(ctx: AuthContext, readonlyOnly: boolean): Ser
   const server = new Server(
     {
       name: effectiveReadonly ? 'lineargo-mcp-readonly' : 'lineargo-mcp',
-      version: '1.0.2',
+      version: '1.0.3',
     },
     {
       capabilities: { tools: {} },

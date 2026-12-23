@@ -12,7 +12,10 @@
 import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import {
+  documents,
+  documentShares,
   issues,
+  projectMilestones,
   projects,
   projectTeams,
   projectUpdates,
@@ -183,17 +186,36 @@ export async function assertIssueAccess(
   return { id: iss.id, teamId: iss.teamId, projectId: iss.projectId };
 }
 
+export async function assertDocumentAccess(
+  ctx: AuthContext,
+  docId: string | null | undefined,
+  message = '无权访问该文档'
+) {
+  if (!docId) throw new HttpError(404, '文档不存在');
+  const [doc] = await db.select().from(documents).where(eq(documents.id, docId)).limit(1);
+  if (!doc || doc.workspaceId !== ctx.workspaceId) throw new HttpError(404, '文档不存在');
+  if (isWorkspaceAdmin(ctx)) return doc;
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
+  const shares = await db.select().from(documentShares).where(eq(documentShares.userId, ctx.userId));
+  const sharedDocIds = new Set(shares.map((s) => s.documentId));
+  if (!canAccessDocument(ctx, doc, accessibleTeamIds, accessibleProjectIds, sharedDocIds, doc.id)) {
+    throw new HttpError(403, message);
+  }
+  return doc;
+}
+
 export async function assertEntityAccessForComment(
   ctx: AuthContext,
   entityType: string,
   entityId: string
 ): Promise<void> {
-  if (isWorkspaceAdmin(ctx)) return;
   if (entityType === 'Issue') {
     await assertIssueAccess(ctx, entityId);
     return;
   }
   if (entityType === 'Project') {
+    if (isWorkspaceAdmin(ctx)) return;
     await assertProjectAccess(ctx, entityId);
     return;
   }
@@ -205,6 +227,20 @@ export async function assertEntityAccessForComment(
       .limit(1);
     if (!upd) throw new HttpError(404, '进度更新不存在');
     await assertProjectAccess(ctx, upd.projectId);
+    return;
+  }
+  if (entityType === 'Document') {
+    await assertDocumentAccess(ctx, entityId);
+    return;
+  }
+  if (entityType === 'ProjectMilestone') {
+    const [ms] = await db
+      .select({ projectId: projectMilestones.projectId })
+      .from(projectMilestones)
+      .where(eq(projectMilestones.id, entityId))
+      .limit(1);
+    if (!ms) throw new HttpError(404, '项目里程碑不存在');
+    await assertProjectAccess(ctx, ms.projectId);
     return;
   }
   if (entityType === 'Team') {
