@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# 仅授予只读代码权限，遵循最小权限原则
+permissions:
+  contents: read
+
+# 同一 PR 连续推送时自动取消旧运行，main 分支推送保留完整校验
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Node 版本与 .nvmrc 及 deploy/Dockerfile 保持一致（24.24.0）
+      - name: 安装 Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 全工作区类型检查
+        run: npm run typecheck
+
+      - name: 运行单元测试
+        run: npm test
+
+      - name: 全工作区构建
+        run: npm run build
