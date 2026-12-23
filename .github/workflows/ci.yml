@@ -39,11 +39,12 @@ jobs:
       - name: 安装依赖
         run: npm ci --no-audit --no-fund
 
+      # 先构建生成内部包 dist 类型声明与产物，再执行类型检查与单元测试
+      - name: 全工作区构建
+        run: npm run build
+
       - name: 全工作区类型检查
         run: npm run typecheck
 
       - name: 运行单元测试
         run: npm test
-
-      - name: 全工作区构建
-        run: npm run build
