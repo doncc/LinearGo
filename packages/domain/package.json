@@ -1,6 +1,6 @@
 {
   "name": "@lineargo/domain",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -16,6 +16,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@lineargo/contracts": "1.0.4"
+    "@lineargo/contracts": "1.0.5"
   }
 }

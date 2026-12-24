@@ -65,6 +65,7 @@ import {
   parseCommentTarget,
   parseLabelMutations,
 } from './issueCommentHelper.js';
+import { normalizeIssueViewFilter } from './projectRelationHelper.js';
 
 // ============== 1. 用户与当前身份 ==============
 export async function getCurrentUser(ctx: AuthContext) {
@@ -717,27 +718,37 @@ export async function listIssues(ctx: AuthContext, input: Record<string, unknown
     conds.push(isNotNull(issues.trashedAt));
   }
 
-  // 解析 view 参数
-  const view = input.view as Record<string, unknown> | undefined;
-  if (view && typeof view === 'object') {
-    if (view.type === 'Team' && view.teamId) {
-      const tid = String(view.teamId);
-      if (!canAccessTeam(accessibleTeamIds, tid)) return { nodes: [], total: 0, skip, limit };
-      conds.push(eq(issues.teamId, tid));
-    } else if (view.type === 'Project' && view.projectId) {
-      const pid = String(view.projectId);
-      const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
-      if (accessibleProjectIds !== null && !accessibleProjectIds.has(pid)) {
-        return { nodes: [], total: 0, skip, limit };
-      }
-      conds.push(eq(issues.projectId, pid));
-    } else if (view.type === 'Cycle' && view.cycleId) {
-      conds.push(eq(issues.cycleId, String(view.cycleId)));
-    } else if (view.type === 'User' && view.userId) {
-      const uid = String(view.userId);
-      if (view.facet === 'created') conds.push(eq(issues.creatorId, uid));
-      else conds.push(eq(issues.assigneeId, uid));
+  // 解析 view 参数（支持 Team / Project / ProjectMilestone / Cycle / User，并防护非法 UUID）
+  const viewFilter = normalizeIssueViewFilter(input.view);
+  if (viewFilter.kind === 'empty') {
+    return { nodes: [], total: 0, skip, limit };
+  }
+  if (viewFilter.kind === 'team') {
+    if (!canAccessTeam(accessibleTeamIds, viewFilter.teamId)) return { nodes: [], total: 0, skip, limit };
+    conds.push(eq(issues.teamId, viewFilter.teamId));
+  } else if (viewFilter.kind === 'project') {
+    const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
+    if (accessibleProjectIds !== null && !accessibleProjectIds.has(viewFilter.projectId)) {
+      return { nodes: [], total: 0, skip, limit };
     }
+    conds.push(eq(issues.projectId, viewFilter.projectId));
+  } else if (viewFilter.kind === 'milestone') {
+    const [ms] = await db
+      .select({ id: projectMilestones.id, projectId: projectMilestones.projectId })
+      .from(projectMilestones)
+      .where(eq(projectMilestones.id, viewFilter.milestoneId))
+      .limit(1);
+    if (!ms) return { nodes: [], total: 0, skip, limit };
+    const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
+    if (accessibleProjectIds !== null && !accessibleProjectIds.has(ms.projectId)) {
+      return { nodes: [], total: 0, skip, limit };
+    }
+    conds.push(eq(issues.milestoneId, ms.id));
+  } else if (viewFilter.kind === 'cycle') {
+    conds.push(eq(issues.cycleId, viewFilter.cycleId));
+  } else if (viewFilter.kind === 'user') {
+    if (viewFilter.facet === 'created') conds.push(eq(issues.creatorId, viewFilter.userId));
+    else conds.push(eq(issues.assigneeId, viewFilter.userId));
   }
 
   // 显式快捷筛选字段（供 REST 与前端使用）

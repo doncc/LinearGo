@@ -24,7 +24,7 @@ import {
   teams,
 } from '../db/schema.js';
 import { LocalChatChannelAdapter } from '../adapters/localAdapters.js';
-import { HttpError, recordActivity, requireWrite, type AuthContext } from './context.js';
+import { HttpError, emitEntityChanged, recordActivity, requireWrite, type AuthContext } from './context.js';
 import { sanitizeUser } from './authService.js';
 import { loadCommentsByEntityMap } from './coreService.js';
 import {
@@ -38,6 +38,14 @@ import {
   type TimelineEntry,
 } from './activityHelper.js';
 import { resolveDocumentId, resolveLabelIds, resolveProjectId, resolveTeamId, resolveUserId } from './resolver.js';
+import {
+  applyProjectTeamMutations,
+  buildProjectSortComparator,
+  computeReplaceTeamDiff,
+  normalizeProjectViewFilter,
+  parseProjectTeamMutations,
+  resolveNextLeadTeamId,
+} from './projectRelationHelper.js';
 import {
   assertDocumentAccess,
   assertProjectAccess,
@@ -231,15 +239,52 @@ export async function createProject(ctx: AuthContext, input: Record<string, unkn
 }
 
 export async function listProjects(ctx: AuthContext, input: Record<string, unknown>) {
-  const accessibleProjectIds = await getAccessibleProjectIds(ctx);
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+  const accessibleProjectIds = await getAccessibleProjectIds(ctx, accessibleTeamIds);
   if (accessibleProjectIds !== null && accessibleProjectIds.size === 0) {
     return { nodes: [], total: 0 };
   }
 
+  // 解析 view 过滤条件（支持 All / Team / ProjectLabel，并拦截非法 UUID）
+  const viewFilter = normalizeProjectViewFilter(input.view);
+  if (viewFilter.kind === 'empty') {
+    return { nodes: [], total: 0 };
+  }
+
+  let viewAllowedIds: Set<string> | null = null;
+  if (viewFilter.kind === 'team') {
+    if (!canAccessTeam(accessibleTeamIds, viewFilter.teamId)) {
+      return { nodes: [], total: 0 };
+    }
+    const [viaJoin, viaLead] = await Promise.all([
+      db.select({ projectId: projectTeams.projectId }).from(projectTeams).where(eq(projectTeams.teamId, viewFilter.teamId)),
+      db.select({ projectId: projects.id }).from(projects).where(and(eq(projects.workspaceId, ctx.workspaceId), eq(projects.leadTeamId, viewFilter.teamId))),
+    ]);
+    viewAllowedIds = new Set([...viaJoin.map((r) => r.projectId), ...viaLead.map((r) => r.projectId)]);
+    if (viewAllowedIds.size === 0) return { nodes: [], total: 0 };
+  } else if (viewFilter.kind === 'label') {
+    const labelled = await db
+      .select({ projectId: entityLabels.entityId })
+      .from(entityLabels)
+      .where(and(eq(entityLabels.entityType, 'project'), eq(entityLabels.labelId, viewFilter.labelId)));
+    viewAllowedIds = new Set(labelled.map((r) => r.projectId));
+    if (viewAllowedIds.size === 0) return { nodes: [], total: 0 };
+  }
+
+  // 合并权限集合与视图集合，确保绝不越权
+  let finalAllowedIds: Set<string> | null = accessibleProjectIds;
+  if (viewAllowedIds !== null) {
+    finalAllowedIds =
+      accessibleProjectIds === null
+        ? viewAllowedIds
+        : new Set([...viewAllowedIds].filter((id) => accessibleProjectIds.has(id)));
+    if (finalAllowedIds.size === 0) return { nodes: [], total: 0 };
+  }
+
   const archiveMode = (input.archiveMode as ArchiveMode) || 'active';
   const conds = [eq(projects.workspaceId, ctx.workspaceId)];
-  if (accessibleProjectIds !== null) {
-    conds.push(inArray(projects.id, [...accessibleProjectIds]));
+  if (finalAllowedIds !== null) {
+    conds.push(inArray(projects.id, [...finalAllowedIds]));
   }
   if (archiveMode === 'active') conds.push(isNull(projects.archivedAt), isNull(projects.trashedAt));
   else if (archiveMode === 'archived') conds.push(isNotNull(projects.archivedAt), isNull(projects.trashedAt));
@@ -249,6 +294,11 @@ export async function listProjects(ctx: AuthContext, input: Record<string, unkno
   let items = await hydrateProjects(rows);
   if (input.filter && typeof input.filter === 'object') {
     items = items.filter((p) => matchFilter(p as unknown as Record<string, unknown>, input.filter as Record<string, unknown>));
+  }
+  const orderBy = typeof input.orderBy === 'string' ? input.orderBy : undefined;
+  const orderDirection = typeof input.orderDirection === 'string' ? input.orderDirection : undefined;
+  if (orderBy || orderDirection) {
+    items = [...items].sort(buildProjectSortComparator(orderBy, orderDirection));
   }
   const total = items.length;
   const skip = typeof input.skip === 'number' ? Math.max(0, input.skip) : 0;
@@ -279,7 +329,12 @@ export async function updateProject(ctx: AuthContext, input: Record<string, unkn
   const projectId = await resolveProjectId(ctx.workspaceId, input.project || input.id);
   if (!projectId) throw new HttpError(400, '缺少项目标识');
   await assertProjectAccess(ctx, projectId, '无权修改该项目');
+  const accessibleTeamIds = await getAccessibleTeamIds(ctx);
+
   const updated = await db.transaction(async (tx) => {
+    const [current] = await tx.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+    if (!current) throw new HttpError(404, '项目不存在');
+
     const patch: Record<string, unknown> = { updatedAt: new Date() };
     if (typeof input.name === 'string') patch.name = input.name.trim();
     if (typeof input.description === 'string' || input.description === null) patch.description = input.description;
@@ -299,8 +354,109 @@ export async function updateProject(ctx: AuthContext, input: Record<string, unkn
     if (Array.isArray(input.links)) patch.links = input.links;
     if (input.archived !== undefined) patch.archivedAt = input.archived ? new Date() : null;
 
+    // 同步维护项目关联团队与主导团队（支持官方增量 add/remove 契约与全量数组）
+    let teamDiff: ReturnType<typeof computeReplaceTeamDiff> | null = null;
+    if (input.teams !== undefined || input.leadTeam !== undefined) {
+      const existingTeamRows = await tx
+        .select({ teamId: projectTeams.teamId })
+        .from(projectTeams)
+        .where(eq(projectTeams.projectId, projectId));
+      const currentTeamIds = existingTeamRows.map((r) => r.teamId);
+
+      let explicitLeadTeamId: string | null | undefined;
+      if (input.leadTeam !== undefined) {
+        explicitLeadTeamId = input.leadTeam === null ? null : await resolveTeamId(ctx.workspaceId, input.leadTeam);
+        if (explicitLeadTeamId && !canAccessTeam(accessibleTeamIds, explicitLeadTeamId)) {
+          throw new HttpError(403, '无权将项目主导团队设为该团队');
+        }
+      }
+
+      let nextTeamIds = currentTeamIds;
+      if (input.teams !== undefined) {
+        const mutation = parseProjectTeamMutations(input.teams);
+        if (mutation.mode === 'delta') {
+          const resolvedSteps: Array<{ op: 'add' | 'remove'; resolvedIds: string[] }> = [];
+          for (const step of mutation.ops) {
+            const resolvedIds: string[] = [];
+            for (const ref of step.refs) {
+              const tid = await resolveTeamId(ctx.workspaceId, ref);
+              if (!tid) continue;
+              if (step.op === 'add' && !canAccessTeam(accessibleTeamIds, tid)) {
+                throw new HttpError(403, '无权将项目关联到该团队');
+              }
+              resolvedIds.push(tid);
+            }
+            resolvedSteps.push({ op: step.op, resolvedIds });
+          }
+          nextTeamIds = applyProjectTeamMutations(currentTeamIds, resolvedSteps).afterIds;
+        } else {
+          const resolvedIds: string[] = [];
+          for (const ref of mutation.refs) {
+            const tid = await resolveTeamId(ctx.workspaceId, ref);
+            if (!tid) continue;
+            if (!currentTeamIds.includes(tid) && !canAccessTeam(accessibleTeamIds, tid)) {
+              throw new HttpError(403, '无权将项目关联到该团队');
+            }
+            resolvedIds.push(tid);
+          }
+          nextTeamIds = resolvedIds;
+        }
+      }
+
+      const synced = resolveNextLeadTeamId({
+        currentLeadTeamId: current.leadTeamId,
+        explicitLeadTeamId,
+        nextTeamIds,
+      });
+
+      if (accessibleTeamIds !== null) {
+        if (synced.finalTeamIds.length === 0) {
+          throw new HttpError(400, '项目至少需要关联一个所属团队');
+        }
+        if (!synced.finalTeamIds.some((tid) => accessibleTeamIds.has(tid))) {
+          throw new HttpError(403, '项目至少需要保留一个自己所属的团队');
+        }
+      }
+
+      patch.leadTeamId = synced.leadTeamId;
+      teamDiff = computeReplaceTeamDiff(currentTeamIds, synced.finalTeamIds);
+
+      if (teamDiff.removedIds.length > 0) {
+        await tx
+          .delete(projectTeams)
+          .where(and(eq(projectTeams.projectId, projectId), inArray(projectTeams.teamId, teamDiff.removedIds)));
+      }
+      if (teamDiff.addedIds.length > 0) {
+        await tx
+          .insert(projectTeams)
+          .values(teamDiff.addedIds.map((tid) => ({ projectId, teamId: tid })))
+          .onConflictDoNothing();
+      }
+    }
+
     const [row] = await tx.update(projects).set(patch).where(eq(projects.id, projectId)).returning();
     if (!row) throw new HttpError(404, '项目不存在');
+
+    if (input.members !== undefined) {
+      const nextMemberIds = new Set<string>();
+      if (Array.isArray(input.members)) {
+        for (const m of input.members) {
+          const uid = await resolveUserId(ctx.workspaceId, m);
+          if (uid) nextMemberIds.add(uid);
+        }
+      } else if (input.members !== null) {
+        throw new HttpError(400, 'members 参数必须是数组或 null');
+      }
+      // 对齐契约：项目负责人始终属于项目成员
+      if (row.leadId) nextMemberIds.add(row.leadId);
+      await tx.delete(projectMembers).where(eq(projectMembers.projectId, projectId));
+      if (nextMemberIds.size > 0) {
+        await tx
+          .insert(projectMembers)
+          .values([...nextMemberIds].map((uid) => ({ projectId, userId: uid })))
+          .onConflictDoNothing();
+      }
+    }
 
     if (input.labels !== undefined) {
       await tx.delete(entityLabels).where(and(eq(entityLabels.entityType, 'project'), eq(entityLabels.entityId, projectId)));
@@ -311,13 +467,22 @@ export async function updateProject(ctx: AuthContext, input: Record<string, unkn
         }
       }
     }
+
+    const activityChanges: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (k !== 'updatedAt') activityChanges[k] = v;
+    }
+    if (teamDiff?.addedIds.length) activityChanges.teamsAdded = teamDiff.addedIds;
+    if (teamDiff?.removedIds.length) activityChanges.teamsRemoved = teamDiff.removedIds;
+    if (input.members !== undefined) activityChanges.membersUpdated = true;
+
     await recordActivity(tx, {
       entityType: 'Project',
       entityId: projectId,
       actorId: ctx.userId,
       action: 'updated',
       channel: ctx.channel,
-      changes: patch,
+      changes: activityChanges,
     });
     return row;
   });
@@ -351,6 +516,7 @@ export async function restoreProject(ctx: AuthContext, input: Record<string, unk
   if (!projectId) throw new HttpError(400, '缺少项目标识');
   await assertProjectAccess(ctx, projectId, '无权恢复该项目');
   await db.update(projects).set({ trashedAt: null, archivedAt: null, updatedAt: new Date() }).where(eq(projects.id, projectId));
+  emitEntityChanged('Project', projectId, 'restored');
   return { ok: true, id: projectId };
 }
 
@@ -601,6 +767,7 @@ export async function createProjectMilestone(ctx: AuthContext, input: Record<str
       targetDate: typeof input.targetDate === 'string' ? input.targetDate : null,
     })
     .returning();
+  emitEntityChanged('ProjectMilestone', row.id, 'created');
   return row;
 }
 
@@ -616,6 +783,7 @@ export async function updateProjectMilestone(ctx: AuthContext, input: Record<str
   if (typeof input.description === 'string' || input.description === null) patch.description = input.description;
   if (typeof input.targetDate === 'string' || input.targetDate === null) patch.targetDate = input.targetDate;
   const [row] = await db.update(projectMilestones).set(patch).where(eq(projectMilestones.id, id)).returning();
+  emitEntityChanged('ProjectMilestone', row.id, 'updated');
   return row;
 }
 
@@ -628,6 +796,7 @@ export async function deleteProjectMilestone(ctx: AuthContext, input: Record<str
   await assertProjectAccess(ctx, existing.projectId, '无权删除该项目里程碑');
   await db.update(issues).set({ milestoneId: null }).where(eq(issues.milestoneId, id));
   await db.delete(projectMilestones).where(eq(projectMilestones.id, id));
+  emitEntityChanged('ProjectMilestone', id, 'deleted');
   return { ok: true, id };
 }
 

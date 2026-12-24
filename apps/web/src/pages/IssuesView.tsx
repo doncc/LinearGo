@@ -17,26 +17,31 @@ import { splitVisibleLabels } from '../lib/issueDisplayHelper';
 export function IssuesView({
   title,
   teamId,
+  projectId,
   assigneeId,
   triageOnly,
   teams,
   users,
+  projects = [],
   onSelectIssue,
   onOpenCreate,
   refreshKey,
 }: {
   title: string;
   teamId?: string;
+  projectId?: string;
   assigneeId?: string;
   triageOnly?: boolean;
   teams: TeamItem[];
   users: UserItem[];
+  projects?: Array<{ id: string; name: string }>;
   onSelectIssue: (id: string) => void;
   onOpenCreate: () => void;
   refreshKey: number;
 }) {
   const [mode, setMode] = useState<'list' | 'board' | 'table'>('list');
   const [archiveMode, setArchiveMode] = useState<'active' | 'archived' | 'trashed'>('active');
+  const [projectFilter, setProjectFilter] = useState(projectId || '');
   const [q, setQ] = useState('');
   const [items, setItems] = useState<IssueItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -45,14 +50,23 @@ export function IssuesView({
   const [triageOwner, setTriageOwner] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState('');
 
-  async function load() {
+  useEffect(() => {
+    setProjectFilter(projectId || '');
+  }, [projectId, teamId, assigneeId, triageOnly]);
+
+  const activeProjectFilter = projectId || projectFilter;
+
+  async function load(overrides?: { q?: string; project?: string }) {
     setLoading(true);
     setError('');
     try {
+      const nextQ = overrides?.q !== undefined ? overrides.q : q;
+      const nextProject = overrides?.project !== undefined ? overrides.project : activeProjectFilter;
       const params = new URLSearchParams({ archiveMode, limit: '500' });
       if (teamId) params.set('teamId', teamId);
+      if (nextProject) params.set('projectId', nextProject);
       if (assigneeId) params.set('assigneeId', assigneeId);
-      if (q.trim()) params.set('q', q.trim());
+      if (nextQ.trim()) params.set('q', nextQ.trim());
       const res = await api<{ nodes: IssueItem[] }>(`/api/issues?${params.toString()}`);
       let nodes = res.nodes || [];
       if (triageOnly) nodes = nodes.filter((n) => n.state?.type === 'triage');
@@ -67,7 +81,7 @@ export function IssuesView({
   useEffect(() => {
     load();
     setSelected([]);
-  }, [teamId, assigneeId, triageOnly, archiveMode, refreshKey]);
+  }, [teamId, activeProjectFilter, assigneeId, triageOnly, archiveMode, refreshKey]);
 
   useEffect(() => {
     if (triageOnly && teamId) {
@@ -141,6 +155,21 @@ export function IssuesView({
               style={{ color: 'var(--text)' }}
             />
           </div>
+
+          {!projectId && projects.length > 0 && (
+            <select
+              aria-label="按项目筛选"
+              value={projectFilter}
+              onChange={(e) => setProjectFilter(e.target.value)}
+              className="h-8 px-2 rounded-md text-[12px] max-w-[180px]"
+              style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text)' }}
+            >
+              <option value="">全部项目</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
+            </select>
+          )}
 
           <select
             value={archiveMode}
@@ -258,12 +287,14 @@ export function IssuesView({
               {archiveMode !== 'active' ? '当前筛选的归档或回收站为空' : '你可以新建第一条工单，或去系统管理导入历史数据'}
             </div>
             <div className="flex justify-center gap-2 pt-1">
-              {q && (
+              {(q || (!projectId && projectFilter)) && (
                 <button
                   type="button"
                   onClick={() => {
+                    const nextProject = projectId || '';
                     setQ('');
-                    setTimeout(load, 0);
+                    if (!projectId) setProjectFilter('');
+                    load({ q: '', project: nextProject });
                   }}
                   className="h-8 px-3 rounded-md text-[12px] cursor-pointer"
                   style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text)' }}
@@ -324,6 +355,15 @@ export function IssuesView({
                   </span>
                   <span className="w-2 h-2 rounded-full shrink-0" style={{ background: item.state?.color || '#94a3b8' }} title={item.state?.name} />
                   <span className="truncate flex-1 font-normal">{item.title}</span>
+                  {!projectId && item.project && (
+                    <span
+                      title={`所属项目：${item.project.name}`}
+                      className="hidden lg:inline-flex items-center h-5 px-1.5 rounded text-[11px] max-w-[140px] truncate shrink-0"
+                      style={{ background: 'var(--surface-raised)', border: '1px solid var(--border)', color: 'var(--text-secondary)' }}
+                    >
+                      {item.project.name}
+                    </span>
+                  )}
                   <span className="hidden md:inline-block text-[11px] px-1.5 py-0.5 rounded shrink-0" style={{ background: 'var(--surface-raised)', color: 'var(--text-secondary)' }}>
                     {item.state?.name || '—'}
                   </span>
@@ -396,6 +436,15 @@ export function IssuesView({
                           <span style={{ color: priorityInfo(it.priority).color }}>{priorityInfo(it.priority).short}</span>
                         </div>
                         <div className="text-[13px] line-clamp-2">{it.title}</div>
+                        {!projectId && it.project && (
+                          <div
+                            title={`所属项目：${it.project.name}`}
+                            className="text-[11px] px-1.5 py-0.5 rounded truncate"
+                            style={{ background: 'var(--surface-raised)', color: 'var(--text-secondary)' }}
+                          >
+                            {it.project.name}
+                          </div>
+                        )}
                         <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           <span className="truncate">{it.assignee?.name || '未指派'}</span>
                           <span className="shrink-0">{it.state?.name || ''}</span>

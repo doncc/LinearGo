@@ -2,7 +2,7 @@
  * LinearGo 主应用外壳
  * 经典左导航 + 中主区 + 右详情抽屉布局；支持亮暗主题切换、快捷键（C / Ctrl+K / Esc）与 SSE 实时局部刷新。
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   CalendarClock,
@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, type LabelItem, type TeamItem, type UserItem } from './lib/api';
+import { shouldReloadMetaForEvent } from './lib/projectDisplayHelper';
 import { AuthPage } from './pages/AuthPage';
 import { IssuesView } from './pages/IssuesView';
 import { CatalogPage, CyclesPage, DocumentsPage, ProjectsPage } from './pages/PlanningPages';
@@ -78,7 +79,7 @@ export function App() {
     }
   }
 
-  async function loadMeta() {
+  const loadMeta = useCallback(async () => {
     if (!me) return;
     const [t, u, p, lb] = await Promise.all([
       api<TeamItem[]>('/api/teams'),
@@ -90,7 +91,10 @@ export function App() {
     setUsers(u || []);
     setProjects(p.nodes || []);
     setIssueLabels(lb.nodes || []);
-  }
+  }, [me]);
+
+  const loadMetaRef = useRef(loadMeta);
+  loadMetaRef.current = loadMeta;
 
   useEffect(() => {
     bootstrap();
@@ -98,7 +102,7 @@ export function App() {
 
   useEffect(() => {
     if (me) loadMeta();
-  }, [me]);
+  }, [me, loadMeta]);
 
   // 登录后静默检查 GitHub Release 是否有新版（只做文字提示，不引导下载）
   useEffect(() => {
@@ -121,14 +125,30 @@ export function App() {
     };
   }, [me]);
 
-  // 轻量 SSE：收到任何实体变更通知时触发局部重新拉取（含 AI Agent 通过 MCP 的修改）
+  // 轻量 SSE：收到实体变更通知时刷新列表，涉及团队/项目/里程碑/标签/成员时防抖同步元数据缓存
   useEffect(() => {
     if (!me) return;
     const es = new EventSource('/api/events');
-    es.addEventListener('change', () => {
+    let metaTimer: ReturnType<typeof setTimeout> | null = null;
+    es.addEventListener('change', (ev) => {
       setRefreshKey((k) => k + 1);
+      let payload: unknown = null;
+      try {
+        payload = ev instanceof MessageEvent && ev.data ? JSON.parse(String(ev.data)) : null;
+      } catch {
+        payload = null;
+      }
+      if (shouldReloadMetaForEvent(payload)) {
+        if (metaTimer) clearTimeout(metaTimer);
+        metaTimer = setTimeout(() => {
+          loadMetaRef.current();
+        }, 150);
+      }
     });
-    return () => es.close();
+    return () => {
+      if (metaTimer) clearTimeout(metaTimer);
+      es.close();
+    };
   }, [me]);
 
   // 全局快捷键：Ctrl/Cmd+K 搜索、C 新建工单、Esc 关闭弹窗抽屉
@@ -201,6 +221,10 @@ export function App() {
   const currentTeamId = activeTeamMatch?.[1];
   const currentTeamSub = activeTeamMatch?.[2];
   const currentTeam = teams.find((t) => t.id === currentTeamId);
+
+  const activeProjectMatch = route.match(/^\/project\/([^/]+)\/issues$/);
+  const currentProjectId = activeProjectMatch?.[1];
+  const currentProject = projects.find((p) => p.id === currentProjectId);
 
   return (
     <div className="h-screen flex overflow-hidden" style={{ background: 'var(--bg)' }}>
@@ -351,6 +375,7 @@ export function App() {
             title="全部工单"
             teams={teams}
             users={users}
+            projects={projects}
             refreshKey={refreshKey}
             onSelectIssue={setActiveIssueId}
             onOpenCreate={() => setCreateOpen(true)}
@@ -362,6 +387,7 @@ export function App() {
             assigneeId={me.id}
             teams={teams}
             users={users}
+            projects={projects}
             refreshKey={refreshKey}
             onSelectIssue={setActiveIssueId}
             onOpenCreate={() => setCreateOpen(true)}
@@ -374,12 +400,36 @@ export function App() {
             triageOnly={currentTeamSub === 'triage'}
             teams={teams}
             users={users}
+            projects={projects}
             refreshKey={refreshKey}
             onSelectIssue={setActiveIssueId}
             onOpenCreate={() => setCreateOpen(true)}
           />
         )}
-        {route === '/projects' && <ProjectsPage teams={teams} onChanged={loadMeta} />}
+        {currentProjectId && (
+          <IssuesView
+            title={`${currentProject?.name || '项目'} · 工单`}
+            projectId={currentProjectId}
+            teams={teams}
+            users={users}
+            projects={projects}
+            refreshKey={refreshKey}
+            onSelectIssue={setActiveIssueId}
+            onOpenCreate={() => setCreateOpen(true)}
+          />
+        )}
+        {route === '/projects' && (
+          <ProjectsPage
+            teams={teams}
+            refreshKey={refreshKey}
+            onChanged={() => {
+              loadMeta();
+              setRefreshKey((k) => k + 1);
+            }}
+            onSelectIssue={setActiveIssueId}
+            onViewProjectIssues={(pid) => setRoute(`/project/${pid}/issues`)}
+          />
+        )}
         {route === '/cycles' && <CyclesPage teams={teams} />}
         {route === '/documents' && <DocumentsPage />}
         {route === '/catalog' && <CatalogPage onChanged={loadMeta} />}
@@ -409,6 +459,7 @@ export function App() {
         projects={projects}
         issueLabels={issueLabels}
         defaultTeamId={currentTeamId}
+        defaultProjectId={currentProjectId}
         onCreated={() => setRefreshKey((k) => k + 1)}
       />
       <CommandPalette

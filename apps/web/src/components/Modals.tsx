@@ -14,6 +14,7 @@ export function CreateIssueModal({
   projects,
   issueLabels,
   defaultTeamId,
+  defaultProjectId,
   onCreated,
 }: {
   open: boolean;
@@ -23,6 +24,7 @@ export function CreateIssueModal({
   projects: Array<{ id: string; name: string }>;
   issueLabels: LabelItem[];
   defaultTeamId?: string;
+  defaultProjectId?: string;
   onCreated: () => void;
 }) {
   const [title, setTitle] = useState('');
@@ -40,10 +42,11 @@ export function CreateIssueModal({
   useEffect(() => {
     if (open) {
       setTeamId(defaultTeamId || teams[0]?.id || '');
+      setProjectId(defaultProjectId || '');
       setDescTab('edit');
       setError('');
     }
-  }, [open, defaultTeamId, teams]);
+  }, [open, defaultTeamId, defaultProjectId, teams]);
 
   if (!open) return null;
 
