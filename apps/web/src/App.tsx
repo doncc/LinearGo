@@ -433,7 +433,7 @@ export function App() {
         {route === '/cycles' && <CyclesPage teams={teams} />}
         {route === '/documents' && <DocumentsPage />}
         {route === '/catalog' && <CatalogPage onChanged={loadMeta} />}
-        {route === '/inbox' && <InboxPage onOpenIssue={setActiveIssueId} />}
+        {route === '/inbox' && <InboxPage onOpenIssue={setActiveIssueId} refreshKey={refreshKey} />}
         {route === '/ops' && <OpsPage />}
         {route === '/admin' && <AdminPage currentUser={me} onDataMutated={() => { loadMeta(); setRefreshKey((k) => k + 1); }} />}
       </main>

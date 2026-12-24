@@ -127,3 +127,87 @@ export function buildCommentThread<T extends BasicComment>(
   }
   return ordered;
 }
+
+export type InboxAssignmentStatus =
+  | 'current'
+  | 'reassigned'
+  | 'unassigned'
+  | 'trashed'
+  | 'missing'
+  | 'unavailable';
+
+export interface InboxBadgeInfo {
+  label: string;
+  tone: 'active' | 'muted' | 'warning';
+}
+
+export interface ActivityDisplayInput {
+  action: string;
+  description?: string | null;
+  changes?: Record<string, unknown> | null;
+}
+
+/**
+ * 解析收件箱工单指派通知的实时状态徽标。
+ * 非指派状态（如转出通知、取消指派通知）返回对应静态徽标；未知类型返回 null。
+ */
+export function resolveInboxNotificationBadge(note: {
+  type?: string | null;
+  assignmentStatus?: InboxAssignmentStatus | null;
+  currentAssignee?: { displayName?: string | null; name?: string | null } | null;
+}): InboxBadgeInfo | null {
+  if (note.type === 'issue_reassigned_away') {
+    return { label: '已转出', tone: 'muted' };
+  }
+  if (note.type === 'issue_unassigned') {
+    return { label: '已取消指派', tone: 'muted' };
+  }
+  if (note.type !== 'issue_assigned') {
+    return null;
+  }
+
+  switch (note.assignmentStatus) {
+    case 'current':
+      return { label: '当前由你负责', tone: 'active' };
+    case 'reassigned': {
+      const name = note.currentAssignee?.displayName?.trim() || note.currentAssignee?.name?.trim() || '其他成员';
+      return { label: `已转交 · 当前：${name}`, tone: 'muted' };
+    }
+    case 'unassigned':
+      return { label: '已取消指派', tone: 'muted' };
+    case 'trashed':
+      return { label: '已在回收站', tone: 'warning' };
+    case 'missing':
+      return { label: '工单已移除', tone: 'warning' };
+    case 'unavailable':
+      return { label: '状态不可见', tone: 'muted' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * 获取工单变更动态的可读中文摘要：
+ * - 优先使用服务端已解析成员姓名的 description
+ * - 若为旧响应缺少 description，按 action 与变更键兜底为简洁中文
+ */
+export function formatIssueActivitySummary(entry: ActivityDisplayInput): string {
+  const desc = typeof entry.description === 'string' ? entry.description.trim() : '';
+  if (desc) return desc;
+
+  const keys = entry.changes ? Object.keys(entry.changes) : [];
+  switch (entry.action) {
+    case 'created':
+      return '创建了工单';
+    case 'trashed':
+      return '将工单移入回收站';
+    case 'restored':
+      return '从回收站恢复了工单';
+    case 'comment_added':
+      return '新增了评论';
+    case 'updated':
+      return keys.length > 0 ? `更新了字段：${keys.join('、')}` : '更新了工单';
+    default:
+      return keys.length > 0 ? `${entry.action}：${keys.join('、')}` : entry.action;
+  }
+}

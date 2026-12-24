@@ -4,11 +4,26 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, KeyRound, Play, Plus, Upload } from 'lucide-react';
 import { api, copyText, formatShortDate, ROLE_LABELS, type UserItem } from '../lib/api';
+import { resolveInboxNotificationBadge, type InboxAssignmentStatus } from '../lib/issueDisplayHelper';
 import { MarkdownContent } from '../components/MarkdownContent';
 
 // ============== 1. 收件箱与提醒 ==============
-export function InboxPage({ onOpenIssue }: { onOpenIssue: (id: string) => void }) {
-  const [notes, setNotes] = useState<Array<{ id: string; entityType: string; entityId: string; summary: string; isRead: boolean; isSnoozed: boolean; createdAt: string }>>([]);
+export function InboxPage({ onOpenIssue, refreshKey = 0 }: { onOpenIssue: (id: string) => void; refreshKey?: number }) {
+  const [notes, setNotes] = useState<
+    Array<{
+      id: string;
+      entityType: string;
+      entityId: string;
+      type?: string;
+      summary: string;
+      isRead: boolean;
+      isSnoozed: boolean;
+      createdAt: string;
+      assignmentStatus?: InboxAssignmentStatus;
+      currentAssignee?: { id: string; name: string; displayName: string | null } | null;
+      issueIdentifier?: string;
+    }>
+  >([]);
   const [reminders, setReminders] = useState<Array<{ id: string; entityId: string; comment?: string; remindAt: string; isDue: boolean }>>([]);
 
   async function load() {
@@ -22,7 +37,7 @@ export function InboxPage({ onOpenIssue }: { onOpenIssue: (id: string) => void }
 
   useEffect(() => {
     load();
-  }, []);
+  }, [refreshKey]);
 
   return (
     <div className="h-full flex flex-col">
@@ -32,7 +47,7 @@ export function InboxPage({ onOpenIssue }: { onOpenIssue: (id: string) => void }
           {notes.filter((n) => !n.isRead).length} 未读
         </span>
       </div>
-      <div className="flex-1 overflow-auto p-6 max-w-3xl space-y-6">
+      <div className="flex-1 overflow-auto p-4 sm:p-6 max-w-3xl space-y-6">
         <div className="space-y-2">
           <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>通知</div>
           {notes.length === 0 ? (
@@ -40,49 +55,80 @@ export function InboxPage({ onOpenIssue }: { onOpenIssue: (id: string) => void }
               暂无通知
             </div>
           ) : (
-            notes.map((n) => (
-              <div
-                key={n.id}
-                className="p-3.5 rounded-xl flex items-center justify-between gap-3"
-                style={{ background: 'var(--surface)', border: '1px solid var(--border)', opacity: n.isRead ? 0.65 : 1 }}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (n.entityType === 'Issue') onOpenIssue(n.entityId);
+            notes.map((n) => {
+              const badge = resolveInboxNotificationBadge(n);
+              const isStale = badge?.tone === 'muted' || badge?.tone === 'warning';
+              const badgeStyle =
+                badge?.tone === 'active'
+                  ? { background: 'rgba(16, 185, 129, 0.14)', color: '#10b981' }
+                  : badge?.tone === 'warning'
+                  ? { background: 'rgba(245, 158, 11, 0.14)', color: 'var(--warning)' }
+                  : { background: 'var(--surface-raised)', color: 'var(--text-muted)' };
+              return (
+                <div
+                  key={n.id}
+                  className="p-3.5 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3"
+                  style={{
+                    background: 'var(--surface)',
+                    border: '1px solid var(--border)',
+                    opacity: n.isRead ? 0.65 : isStale ? 0.85 : 1,
                   }}
-                  className="text-left flex-1 bg-transparent border-0 cursor-pointer text-[13px]"
-                  style={{ color: 'var(--text)' }}
                 >
-                  <div>{n.summary}</div>
-                  <div className="text-[11px] font-mono-id mt-0.5" style={{ color: 'var(--text-muted)' }}>{formatShortDate(n.createdAt)}</div>
-                </button>
-                <div className="flex gap-2 text-[12px]">
                   <button
                     type="button"
-                    onClick={async () => {
-                      await api(`/api/inbox/${n.id}`, { method: 'PATCH', body: JSON.stringify({ isRead: !n.isRead }) });
-                      await load();
+                    onClick={() => {
+                      if (n.entityType === 'Issue' && n.assignmentStatus !== 'missing' && n.assignmentStatus !== 'unavailable') {
+                        onOpenIssue(n.entityId);
+                      }
                     }}
-                    className="bg-transparent border-0 cursor-pointer"
-                    style={{ color: 'var(--accent)' }}
-                  >
-                    {n.isRead ? '标未读' : '已读'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await api(`/api/inbox/${n.id}`, { method: 'PATCH', body: JSON.stringify({ isArchived: true }) });
-                      await load();
+                    className="text-left flex-1 min-w-0 bg-transparent border-0 p-0 text-[13px]"
+                    style={{
+                      color: 'var(--text)',
+                      cursor: n.entityType === 'Issue' && n.assignmentStatus !== 'missing' && n.assignmentStatus !== 'unavailable' ? 'pointer' : 'default',
                     }}
-                    className="bg-transparent border-0 cursor-pointer"
-                    style={{ color: 'var(--text-muted)' }}
                   >
-                    归档
+                    <div className="break-words">{n.summary}</div>
+                    <div className="flex flex-wrap items-center gap-2 mt-1">
+                      <span className="text-[11px] font-mono-id" style={{ color: 'var(--text-muted)' }}>
+                        {formatShortDate(n.createdAt)}
+                      </span>
+                      {badge && (
+                        <span
+                          className="text-[11px] px-1.5 py-0.5 rounded-md font-medium whitespace-nowrap"
+                          style={badgeStyle}
+                        >
+                          {badge.label}
+                        </span>
+                      )}
+                    </div>
                   </button>
+                  <div className="flex gap-3 sm:gap-2 text-[12px] shrink-0 self-end sm:self-center">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api(`/api/inbox/${n.id}`, { method: 'PATCH', body: JSON.stringify({ isRead: !n.isRead }) });
+                        await load();
+                      }}
+                      className="bg-transparent border-0 cursor-pointer"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {n.isRead ? '标未读' : '已读'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api(`/api/inbox/${n.id}`, { method: 'PATCH', body: JSON.stringify({ isArchived: true }) });
+                        await load();
+                      }}
+                      className="bg-transparent border-0 cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      归档
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 

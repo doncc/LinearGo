@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import {
   BUILTIN_COLORS,
   BUILTIN_ICONS,
@@ -76,6 +76,11 @@ import {
   getAccessibleUserIds,
   isWorkspaceAdmin,
 } from './accessHelper.js';
+import {
+  computeInboxAssignmentMeta,
+  type BriefAssignee,
+  type InboxIssueSnapshot,
+} from './assignmentHelper.js';
 
 const docsAdapter = new LocalDocsAdapter();
 const feedbackAdapter = new LocalFeedbackAdapter(getDefaultWorkspaceId);
@@ -344,14 +349,77 @@ export async function listInboxNotifications(ctx: AuthContext, input?: Record<st
     .where(includeArchived ? eq(inboxNotifications.userId, ctx.userId) : and(eq(inboxNotifications.userId, ctx.userId), isNull(inboxNotifications.archivedAt)))
     .orderBy(desc(inboxNotifications.createdAt));
 
+  // 读取时批量回查工单指派类通知的实时归属（兼容存量历史通知，零 DDL，严格按团队权限隔离）
+  const assignedIssueIds = [
+    ...new Set(
+      rows
+        .filter((r) => r.entityType === 'Issue' && r.type === 'issue_assigned')
+        .map((r) => r.entityId)
+    ),
+  ];
+
+  const issueSnapshotMap = new Map<string, InboxIssueSnapshot>();
+  const assigneesById = new Map<string, BriefAssignee>();
+  let accessibleTeamIds: Set<string> | null = null;
+
+  if (assignedIssueIds.length > 0) {
+    accessibleTeamIds = await getAccessibleTeamIds(ctx);
+    const issueRows = await db
+      .select({
+        id: issues.id,
+        identifier: issues.identifier,
+        teamId: issues.teamId,
+        assigneeId: issues.assigneeId,
+        trashedAt: issues.trashedAt,
+      })
+      .from(issues)
+      .where(and(eq(issues.workspaceId, ctx.workspaceId), inArray(issues.id, assignedIssueIds)));
+
+    const visibleAssigneeIds = new Set<string>();
+    for (const iss of issueRows) {
+      issueSnapshotMap.set(iss.id, iss);
+      if (canAccessTeam(accessibleTeamIds, iss.teamId) && !iss.trashedAt && iss.assigneeId) {
+        visibleAssigneeIds.add(iss.assigneeId);
+      }
+    }
+
+    if (visibleAssigneeIds.size > 0) {
+      const userRows = await db
+        .select({ id: users.id, name: users.name, displayName: users.displayName })
+        .from(users)
+        .where(inArray(users.id, [...visibleAssigneeIds]));
+      for (const u of userRows) {
+        assigneesById.set(u.id, {
+          id: u.id,
+          name: u.name,
+          displayName: u.displayName,
+        });
+      }
+    }
+  }
+
   const dueReminders = await db.select().from(reminders).where(eq(reminders.userId, ctx.userId)).orderBy(desc(reminders.remindAt));
   return {
-    nodes: rows.map((r) => ({
-      ...r,
-      isRead: Boolean(r.readAt),
-      isArchived: Boolean(r.archivedAt),
-      isSnoozed: isSnoozedActive(r.snoozedUntilAt),
-    })),
+    nodes: rows.map((r) => {
+      const base = {
+        ...r,
+        isRead: Boolean(r.readAt),
+        isArchived: Boolean(r.archivedAt),
+        isSnoozed: isSnoozedActive(r.snoozedUntilAt),
+      };
+      if (r.entityType !== 'Issue' || r.type !== 'issue_assigned') {
+        return base;
+      }
+      const snapshot = issueSnapshotMap.get(r.entityId);
+      const canAccess = snapshot ? canAccessTeam(accessibleTeamIds, snapshot.teamId) : false;
+      const meta = computeInboxAssignmentMeta({
+        recipientUserId: ctx.userId,
+        issue: snapshot,
+        canAccess,
+        assigneesById,
+      });
+      return { ...base, ...meta };
+    }),
     reminders: dueReminders.map((rm) => ({
       ...rm,
       isDue: isReminderDue(rm.remindAt, rm.dismissedAt),

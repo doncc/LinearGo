@@ -25,7 +25,11 @@ import {
   type TeamItem,
   type UserItem,
 } from '../lib/api';
-import { buildCommentThread, filterSelectableIssueLabels } from '../lib/issueDisplayHelper';
+import {
+  buildCommentThread,
+  filterSelectableIssueLabels,
+  formatIssueActivitySummary,
+} from '../lib/issueDisplayHelper';
 import { MarkdownContent } from './MarkdownContent';
 
 interface DetailedIssue extends IssueItem {
@@ -45,6 +49,7 @@ interface DetailedIssue extends IssueItem {
     createdAt: string;
     actor: UserItem | null;
     changes: Record<string, unknown>;
+    description?: string;
   }>;
 }
 
@@ -963,12 +968,14 @@ export function IssueDrawer({
               <div className="text-[12px] font-medium">变更动态（{detail.activity.length}）</div>
               <div className="space-y-1.5">
                 {detail.activity.slice(0, 12).map((a) => (
-                  <div key={a.id} className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    <span>
-                      {a.actor?.name || '系统'} · {a.action}
-                      <span className="ml-1.5 px-1 rounded font-mono-id" style={{ background: 'var(--surface-raised)' }}>{a.channel}</span>
+                  <div key={a.id} className="flex items-start justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    <span className="min-w-0 break-words leading-relaxed">
+                      <span style={{ color: 'var(--text-secondary)' }}>{a.actor?.name || '系统'}</span>
+                      {' · '}
+                      {formatIssueActivitySummary(a)}
+                      <span className="ml-1.5 px-1 rounded font-mono-id inline-block" style={{ background: 'var(--surface-raised)' }}>{a.channel}</span>
                     </span>
-                    <span className="tabular-nums">{formatShortDate(a.createdAt)}</span>
+                    <span className="tabular-nums shrink-0">{formatShortDate(a.createdAt)}</span>
                   </div>
                 ))}
               </div>

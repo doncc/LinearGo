@@ -66,6 +66,7 @@ import {
   parseLabelMutations,
 } from './issueCommentHelper.js';
 import { normalizeIssueViewFilter } from './projectRelationHelper.js';
+import { buildUserNameMap, planIssueAssignment } from './assignmentHelper.js';
 
 // ============== 1. 用户与当前身份 ==============
 export async function getCurrentUser(ctx: AuthContext) {
@@ -504,6 +505,7 @@ export async function getIssueByIdOrIdent(ctx: AuthContext, idOrIdent: string) {
     .orderBy(asc(comments.createdAt));
   const allUsers = await db.select().from(users);
   const userMap = new Map(allUsers.map((u) => [u.id, sanitizeUser(u)]));
+  const userNameMap = buildUserNameMap(userMap);
   const actRows = await db
     .select()
     .from(activityLogs)
@@ -514,7 +516,13 @@ export async function getIssueByIdOrIdent(ctx: AuthContext, idOrIdent: string) {
     ...hydrated,
     children: await hydrateIssues(childrenRows),
     comments: commentRows.map((c) => ({ ...c, author: c.authorId ? userMap.get(c.authorId) || null : null })),
-    activity: actRows.map((a) => ({ ...a, actor: a.actorId ? userMap.get(a.actorId) || null : null })),
+    activity: actRows.map((a) => ({
+      ...a,
+      actor: a.actorId ? userMap.get(a.actorId) || null : null,
+      description: formatActivityLogDescription(`工单 ${row.identifier}`, a.action, a.changes, {
+        userNames: userNameMap,
+      }),
+    })),
   };
 }
 
@@ -670,23 +678,37 @@ export async function createIssue(ctx: AuthContext, input: Record<string, unknow
       }
     }
 
+    const assignmentPlan = planIssueAssignment({
+      mode: 'created',
+      identifier: row.identifier,
+      title: row.title,
+      actorId: ctx.userId,
+      actorName: ctx.name,
+      previousAssigneeId: null,
+      nextAssigneeId: assigneeId,
+    });
+
     await recordActivity(tx, {
       entityType: 'Issue',
       entityId: row.id,
       actorId: ctx.userId,
       action: 'created',
       channel: ctx.channel,
-      changes: { identifier: row.identifier, title: row.title },
+      changes: {
+        identifier: row.identifier,
+        title: row.title,
+        ...assignmentPlan.activityChanges,
+      },
     });
 
-    if (assigneeId) {
+    for (const note of assignmentPlan.notifications) {
       await pushNotification(tx, {
-        userId: assigneeId,
+        userId: note.userId,
         actorId: ctx.userId,
         entityType: 'Issue',
         entityId: row.id,
-        type: 'issue_assigned',
-        summary: `你被指派了工单 ${row.identifier}：${row.title}`,
+        type: note.type,
+        summary: note.summary,
       });
     }
 
@@ -858,8 +880,15 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
       const e = unwrapValue<number>(input.estimate);
       patch.estimate = typeof e === 'number' ? e : null;
     }
+    let assigneeProvided = false;
+    let nextAssigneeId: string | null = current.assigneeId;
     if (input.assignee !== undefined) {
-      patch.assigneeId = input.assignee === null ? null : await resolveUserId(ctx.workspaceId, input.assignee);
+      assigneeProvided = true;
+      nextAssigneeId = input.assignee === null ? null : await resolveUserId(ctx.workspaceId, input.assignee);
+      // 仅在实际发生变化时写入 patch，避免重复无变化指派污染审计日志
+      if (nextAssigneeId !== current.assigneeId) {
+        patch.assigneeId = nextAssigneeId;
+      }
     }
     if (input.delegate !== undefined) {
       patch.delegateId = input.delegate === null ? null : await resolveUserId(ctx.workspaceId, input.delegate);
@@ -955,6 +984,41 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
       if (diff.removedIds.length > 0) activityChanges.labelsRemoved = diff.removedIds;
     }
 
+    let assignmentPlan = planIssueAssignment({
+      mode: 'updated',
+      identifier: row.identifier,
+      title: row.title,
+      actorId: ctx.userId,
+      actorName: ctx.name,
+      assigneeProvided,
+      previousAssigneeId: current.assigneeId,
+      nextAssigneeId,
+    });
+
+    if (assignmentPlan.changed) {
+      // 仅在实际发生改派时查询涉及成员名称，避免拖慢常规字段更新
+      const involvedIds = [...new Set([current.assigneeId, nextAssigneeId, ctx.userId].filter(Boolean) as string[])];
+      const involvedUsers = involvedIds.length
+        ? await tx
+            .select({ id: users.id, displayName: users.displayName, name: users.name, email: users.email })
+            .from(users)
+            .where(inArray(users.id, involvedIds))
+        : [];
+      const userNameMap = buildUserNameMap(new Map(involvedUsers.map((u) => [u.id, u])));
+      assignmentPlan = planIssueAssignment({
+        mode: 'updated',
+        identifier: row.identifier,
+        title: row.title,
+        actorId: ctx.userId,
+        actorName: userNameMap.get(ctx.userId) || ctx.name,
+        assigneeProvided,
+        previousAssigneeId: current.assigneeId,
+        nextAssigneeId,
+        userNames: userNameMap,
+      });
+      Object.assign(activityChanges, assignmentPlan.activityChanges);
+    }
+
     await recordActivity(tx, {
       entityType: 'Issue',
       entityId: issueId,
@@ -964,14 +1028,14 @@ export async function updateIssue(ctx: AuthContext, input: Record<string, unknow
       changes: activityChanges,
     });
 
-    if (patch.assigneeId && patch.assigneeId !== current.assigneeId) {
+    for (const note of assignmentPlan.notifications) {
       await pushNotification(tx, {
-        userId: patch.assigneeId as string,
+        userId: note.userId,
         actorId: ctx.userId,
         entityType: 'Issue',
         entityId: issueId,
-        type: 'issue_assigned',
-        summary: `工单 ${row.identifier} 已指派给你：${row.title}`,
+        type: note.type,
+        summary: note.summary,
       });
     }
 
@@ -1122,6 +1186,7 @@ export async function queryIssueActivity(ctx: AuthContext, input: Record<string,
 
   const allUsers = await db.select().from(users);
   const umap = new Map(allUsers.map((u) => [u.id, sanitizeUser(u)]));
+  const userNameMap = buildUserNameMap(umap);
 
   const logsByIssue = new Map<string, Array<typeof activityLogs.$inferSelect>>();
   if (include.has('history') && validIds.length > 0) {
@@ -1158,7 +1223,9 @@ export async function queryIssueActivity(ctx: AuthContext, input: Record<string,
         at: iso,
         type: r.action,
         actor: actor as unknown as Record<string, unknown> | null,
-        description: formatActivityLogDescription(`工单 ${issueInfo.identifier}`, r.action, r.changes),
+        description: formatActivityLogDescription(`工单 ${issueInfo.identifier}`, r.action, r.changes, {
+          userNames: userNameMap,
+        }),
         action: r.action,
         channel: r.channel,
         changes: r.changes,

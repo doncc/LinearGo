@@ -7,6 +7,7 @@
  * - 倒序排序、分页切片与统一返回包装（单目标兼容旧字段）
  */
 import { HttpError } from './context.js';
+import { formatAssigneeActivityDescription } from './assignmentHelper.js';
 
 export const MAX_ACTIVITY_TARGETS = 10;
 export const DEFAULT_ACTIVITY_LIMIT = 50;
@@ -180,12 +181,22 @@ export function filterSortAndPaginateTimeline(
 
 /**
  * 为活动日志生成可读的中文描述摘要。
+ * 可选传入 userNames 以在工单创建与改派时解析成员姓名；省略时保持既有兼容行为。
  */
 export function formatActivityLogDescription(
   entityLabel: string,
   action: string,
-  changes?: Record<string, unknown> | null
+  changes?: Record<string, unknown> | null,
+  options?: { userNames?: Map<string, string> }
 ): string {
+  const assigneeDesc = formatAssigneeActivityDescription(
+    entityLabel,
+    action,
+    changes,
+    options?.userNames
+  );
+  if (assigneeDesc) return assigneeDesc;
+
   const keys = changes ? Object.keys(changes) : [];
   switch (action) {
     case 'created':
